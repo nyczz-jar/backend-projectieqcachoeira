@@ -1,8 +1,57 @@
 const cors = require('cors');
 const express = require('express');
 const prisma = require('./lib/prisma');
+const { createAccessToken, verifyAccessToken } = require('./utils/accessToken');
+const { hashPassword, verifyPassword } = require('./utils/passwordHash');
 
 const TRIAGE_STATUSES = ['Pendente', 'Em Atendimento', 'Encaminhado', 'Concluído'];
+const INVALID_CREDENTIALS = 'E-mail ou senha inválidos.';
+const DUMMY_PASSWORD_HASH = '0'.repeat(64);
+const DUMMY_PASSWORD_SALT = '0'.repeat(32);
+
+function publicUser(user) {
+  return {
+    id: user.id,
+    nome: user.nome,
+    email: user.email,
+    role: user.role,
+    createdAt: user.createdAt,
+  };
+}
+
+function validEmail(email) {
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+function requireAuth(prismaClient) {
+  return async (req, res, next) => {
+    const authorization = req.get('authorization') || '';
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
+    let tokenPayload;
+    try {
+      tokenPayload = match ? verifyAccessToken(match[1]) : null;
+    } catch (error) {
+      console.error('[AUTH] JWT configuration error:', error);
+      return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
+    }
+
+    if (!tokenPayload) {
+      return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+    }
+
+    try {
+      const user = await prismaClient.usuario.findUnique({
+        where: { id: tokenPayload.userId },
+        select: { id: true },
+      });
+      if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return next();
+    } catch (error) {
+      console.error('[AUTH] Failed to validate request session:', error);
+      return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
+    }
+  };
+}
 
 function parseOptionalDate(value) {
   if (value === undefined || value === null || value === '') return { value: null };
@@ -66,6 +115,113 @@ function createApp(prismaClient = prisma) {
   app.get('/', (_req, res) => {
     res.json({ status: 'Backend a funcionar perfeitamente!' });
   });
+
+  app.post('/auth/register', async (req, res) => {
+    const body = req.body || {};
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const password = body.password;
+    const nome = body.nome === undefined ? null : body.nome;
+
+    if (!validEmail(email)) {
+      return res.status(400).json({ error: 'Informe um e-mail válido.' });
+    }
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
+    }
+    if (nome !== null && typeof nome !== 'string') {
+      return res.status(400).json({ error: 'O nome deve ser texto.' });
+    }
+
+    try {
+      const existingUser = await prismaClient.usuario.findUnique({ where: { email } });
+      if (existingUser) {
+        return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
+      }
+
+      const { passwordHash, passwordSalt } = await hashPassword(password);
+      const user = await prismaClient.usuario.create({
+        data: {
+          ...(nome !== null && nome.trim() ? { nome: nome.trim() } : {}),
+          email,
+          passwordHash,
+          passwordSalt,
+          role: 'Membro',
+        },
+      });
+      return res.status(201).json(publicUser(user));
+    } catch (error) {
+      if (error.code === 'P2002') {
+        return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
+      }
+      console.error('[POST /auth/register] Failed to register user:', error);
+      return res.status(500).json({ error: 'Não foi possível criar a conta.' });
+    }
+  });
+
+  app.post('/auth/login', async (req, res) => {
+    const body = req.body || {};
+    const identifier = body.identifier ?? body.usuario ?? body.email;
+    const email = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
+    const password = body.password;
+
+    if (!validEmail(email) || typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'Informe um e-mail válido e uma senha com pelo menos 8 caracteres.' });
+    }
+
+    try {
+      const user = await prismaClient.usuario.findUnique({ where: { email } });
+      const passwordMatches = await verifyPassword(
+        password,
+        user ? user.passwordHash : DUMMY_PASSWORD_HASH,
+        user ? user.passwordSalt : DUMMY_PASSWORD_SALT,
+      );
+      if (!user || !passwordMatches) {
+        return res.status(401).json({ error: INVALID_CREDENTIALS });
+      }
+
+      const token = createAccessToken(user.id);
+      return res.json({
+        token,
+        user: { id: user.id, nome: user.nome, email: user.email, role: user.role },
+      });
+    } catch (error) {
+      console.error('[POST /auth/login] Failed to authenticate user:', error);
+      return res.status(500).json({ error: 'Não foi possível iniciar a sessão.' });
+    }
+  });
+
+  app.get('/auth/me', async (req, res) => {
+    const authorization = req.get('authorization') || '';
+    const match = authorization.match(/^Bearer\s+(.+)$/i);
+    let tokenPayload;
+    try {
+      tokenPayload = match ? verifyAccessToken(match[1]) : null;
+    } catch (error) {
+      console.error('[GET /auth/me] JWT configuration error:', error);
+      return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
+    }
+    if (!tokenPayload) {
+      return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+    }
+
+    try {
+      const user = await prismaClient.usuario.findUnique({
+        where: { id: tokenPayload.userId },
+      });
+      if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return res.json({
+        id: user.id,
+        nome: user.nome,
+        email: user.email,
+        role: user.role,
+      });
+    } catch (error) {
+      console.error('[GET /auth/me] Failed to fetch current user:', error);
+      return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
+    }
+  });
+
+  app.use(requireAuth(prismaClient));
 
   app.get('/dashboard/summary', async (_req, res) => {
     const now = new Date();

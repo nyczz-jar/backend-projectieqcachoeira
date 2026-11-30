@@ -5,6 +5,7 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 } 
 
 model Event {
@@ -94,4 +95,15 @@ model VagaEmprego {
   updatedAt       DateTime @updatedAt
 
   @@index([statusAprovacao, dataPublicacao])
+}
+
+model Usuario {
+  id           String   @id @default(uuid())
+  nome         String?
+  email        String   @unique
+  passwordHash String
+  passwordSalt String
+  role         String   @default("Membro")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 }

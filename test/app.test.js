@@ -2,10 +2,26 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { after, before, test } = require('node:test');
 const { createApp } = require('../src/app');
+const { hashPassword, verifyPassword } = require('../src/utils/passwordHash');
+const { createAccessToken } = require('../src/utils/accessToken');
+
+process.env.JWT_SECRET = 'test-secret-with-at-least-thirty-two-bytes';
+const testSessionToken = createAccessToken('authenticated-test-user');
+
+function fetch(url, options = {}) {
+  return globalThis.fetch(url, {
+    ...options,
+    headers: {
+      authorization: `Bearer ${testSessionToken}`,
+      ...options.headers,
+    },
+  });
+}
 
 let server;
 let baseUrl;
 let failDatabaseRequests = false;
+let usuarioRecord = null;
 const calls = [];
 const financialTransaction = {
   id: 1,
@@ -177,12 +193,142 @@ const prisma = {
       return { ...jobRecord, ...data };
     },
   },
+  usuario: {
+    findUnique: async ({ where }) => {
+      if (where.id === 'authenticated-test-user') return { id: where.id };
+      calls.push(['usuario.findUnique', where]);
+      if (!usuarioRecord) return null;
+      return where.id === usuarioRecord.id || where.email === usuarioRecord.email ? usuarioRecord : null;
+    },
+    create: async ({ data }) => {
+      calls.push(['usuario.create', data]);
+      if (usuarioRecord?.email === data.email) {
+        const error = new Error('Unique constraint failed');
+        error.code = 'P2002';
+        throw error;
+      }
+      usuarioRecord = {
+        id: 'user-uuid-1',
+        role: 'ADMIN',
+        createdAt: new Date('2026-11-30T12:00:00.000Z'),
+        updatedAt: new Date('2026-11-30T12:00:00.000Z'),
+        ...data,
+      };
+      return usuarioRecord;
+    },
+  },
 };
 
 before(async () => {
   server = createApp(prisma).listen(0, '127.0.0.1');
   await once(server, 'listening');
   baseUrl = `http://127.0.0.1:${server.address().port}`;
+});
+
+test('password hashes use a unique salt and verify passwords without storing plaintext', async () => {
+  const firstHash = await hashPassword('senha-segura-1');
+  const secondHash = await hashPassword('senha-segura-1');
+
+  assert.notEqual(firstHash.passwordSalt, secondHash.passwordSalt);
+  assert.notEqual(firstHash.passwordHash, secondHash.passwordHash);
+  assert.equal(await verifyPassword('senha-segura-1', firstHash.passwordHash, firstHash.passwordSalt), true);
+  assert.equal(await verifyPassword('outra-senha', firstHash.passwordHash, firstHash.passwordSalt), false);
+  await assert.rejects(hashPassword('curta'), /pelo menos 8 caracteres/);
+});
+
+test('POST /auth/register validates passwords, normalizes email, and excludes password hashes from responses', async () => {
+  usuarioRecord = null;
+  const shortPasswordResponse = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'user@example.com', password: 'curta' }),
+  });
+  assert.equal(shortPasswordResponse.status, 400);
+
+  const response = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ nome: '  Usuário Teste ', email: ' User@Example.com ', password: 'senha-segura-1' }),
+  });
+  const user = await response.json();
+
+  assert.equal(response.status, 201);
+  assert.equal(user.email, 'user@example.com');
+  assert.equal(user.nome, 'Usuário Teste');
+  assert.equal(user.role, 'Membro');
+  assert.equal(user.passwordHash, undefined);
+  assert.equal(user.passwordSalt, undefined);
+  assert.notEqual(usuarioRecord.passwordHash, 'senha-segura-1');
+  assert.equal(await verifyPassword('senha-segura-1', usuarioRecord.passwordHash, usuarioRecord.passwordSalt), true);
+});
+
+test('POST /auth/register returns conflict for an already registered email', async () => {
+  usuarioRecord = {
+    id: 'user-uuid-1',
+    email: 'user@example.com',
+    passwordHash: '0'.repeat(64),
+    passwordSalt: '0'.repeat(32),
+  };
+  const response = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'USER@example.com', password: 'senha-segura-1' }),
+  });
+
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).error, 'Este e-mail já está cadastrado.');
+});
+
+test('POST /auth/login and GET /auth/me authenticate users with a signed token', async () => {
+  const password = 'senha-segura-1';
+  const hashedPassword = await hashPassword(password);
+  usuarioRecord = {
+    id: 'user-uuid-1',
+    nome: 'Usuário Teste',
+    email: 'user@example.com',
+    role: 'ADMIN',
+    createdAt: new Date('2026-11-30T12:00:00.000Z'),
+    ...hashedPassword,
+  };
+
+  const loginResponse = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ usuario: ' USER@example.com ', password }),
+  });
+  const session = await loginResponse.json();
+  assert.equal(loginResponse.status, 200);
+  assert.equal(session.user.email, 'user@example.com');
+  assert.equal(session.user.passwordHash, undefined);
+  assert.ok(session.token);
+
+  const meResponse = await fetch(`${baseUrl}/auth/me`, {
+    headers: { authorization: `Bearer ${session.token}` },
+  });
+  assert.equal(meResponse.status, 200);
+  assert.deepEqual(await meResponse.json(), {
+    id: 'user-uuid-1',
+    nome: 'Usuário Teste',
+    email: 'user@example.com',
+    role: 'ADMIN',
+  });
+
+  const invalidResponse = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'user@example.com', password: 'senha-invalida' }),
+  });
+  assert.equal(invalidResponse.status, 401);
+  assert.equal((await invalidResponse.json()).error, 'E-mail ou senha inválidos.');
+
+  const noTokenResponse = await globalThis.fetch(`${baseUrl}/auth/me`);
+  assert.equal(noTokenResponse.status, 401);
+});
+
+test('business endpoints reject requests without a valid access token', async () => {
+  const response = await globalThis.fetch(`${baseUrl}/events`);
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).error, 'Sessão inválida ou expirada.');
 });
 
 test('GET /dashboard/summary returns current database metrics and recent records', async () => {
