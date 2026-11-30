@@ -19,7 +19,8 @@
     "test": "node --test test/app.test.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",
-    "prisma:validate": "prisma validate"
+    "prisma:validate": "prisma validate",
+    "admin:promote": "node scripts/promote-admin.js"
   },
   "devDependencies": {
     "prisma": "^5.22.0"

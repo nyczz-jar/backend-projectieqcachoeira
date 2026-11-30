@@ -6,18 +6,28 @@ const { createApp } = require('../src/app');
 const { sendVerificationEmail } = require('../src/services/emailService');
 const { hashPassword, verifyPassword } = require('../src/utils/passwordHash');
 const { createAccessToken } = require('../src/utils/accessToken');
+const { promoteFirstAdmin, runCli } = require('../scripts/promote-admin');
 
 process.env.JWT_SECRET = 'test-secret-with-at-least-thirty-two-bytes';
 const testSessionToken = createAccessToken('authenticated-test-user');
+const adminSessionToken = createAccessToken('authenticated-admin-user');
 
-function fetch(url, options = {}) {
+function fetchWithToken(token, url, options = {}) {
   return globalThis.fetch(url, {
     ...options,
     headers: {
-      authorization: `Bearer ${testSessionToken}`,
+      authorization: `Bearer ${token}`,
       ...options.headers,
     },
   });
+}
+
+function fetch(url, options = {}) {
+  return fetchWithToken(testSessionToken, url, options);
+}
+
+function fetchAsAdmin(url, options = {}) {
+  return fetchWithToken(adminSessionToken, url, options);
 }
 
 let server;
@@ -25,6 +35,7 @@ let baseUrl;
 let failDatabaseRequests = false;
 let failEmailSend = false;
 let usuarioRecord = null;
+let adminUsers = [];
 const calls = [];
 const verificationEmails = [];
 const emailService = {
@@ -205,15 +216,25 @@ const prisma = {
     },
   },
   usuario: {
-    findUnique: async ({ where }) => {
-      if (where.id === 'authenticated-test-user') return { id: where.id };
-      calls.push(['usuario.findUnique', where]);
-      if (!usuarioRecord) return null;
-      return where.id === usuarioRecord.id
-        || where.email === usuarioRecord.email
-        || where.verificationTokenHash === usuarioRecord.verificationTokenHash
-          ? usuarioRecord
-          : null;
+    findUnique: async ({ where, select }) => {
+      if (!select?.role) calls.push(['usuario.findUnique', where]);
+      const user = adminUsers.find((candidate) => (
+        (where.id && candidate.id === where.id)
+        || (where.email && candidate.email === where.email)
+        || (where.verificationTokenHash && candidate.verificationTokenHash === where.verificationTokenHash)
+      )) || (where.id === 'authenticated-test-user'
+        ? { id: where.id, role: 'Membro', emailVerificado: true }
+        : where.id === 'authenticated-admin-user'
+          ? { id: where.id, role: 'ADMIN', emailVerificado: true }
+          : usuarioRecord && (
+            where.id === usuarioRecord.id
+            || where.email === usuarioRecord.email
+            || (where.verificationTokenHash && where.verificationTokenHash === usuarioRecord.verificationTokenHash)
+          )
+            ? usuarioRecord
+            : null);
+      if (!user || !select) return user;
+      return Object.fromEntries(Object.keys(select).map((field) => [field, user[field]]));
     },
     create: async ({ data }) => {
       calls.push(['usuario.create', data]);
@@ -231,8 +252,24 @@ const prisma = {
       };
       return usuarioRecord;
     },
-    update: async ({ where, data }) => {
+    findMany: async ({ select, orderBy }) => {
+      calls.push(['usuario.findMany', { select, orderBy }]);
+      return adminUsers.map((user) => Object.fromEntries(
+        Object.keys(select).map((field) => [field, user[field]]),
+      ));
+    },
+    count: async ({ where }) => {
+      calls.push(['usuario.count', where]);
+      return adminUsers.filter((user) => user.role === where.role).length;
+    },
+    update: async ({ where, data, select }) => {
       calls.push(['usuario.update', where, data]);
+      const adminUser = adminUsers.find((candidate) => candidate.id === where.id);
+      if (adminUser) {
+        Object.assign(adminUser, data);
+        if (!select) return adminUser;
+        return Object.fromEntries(Object.keys(select).map((field) => [field, adminUser[field]]));
+      }
       if (!usuarioRecord || where.id !== usuarioRecord.id) {
         const error = new Error('Record not found');
         error.code = 'P2025';
@@ -253,6 +290,7 @@ const prisma = {
       return { count: 1 };
     },
   },
+  $transaction: async (operation) => operation(prisma),
 };
 
 before(async () => {
@@ -313,13 +351,19 @@ test('POST /auth/register validates passwords, normalizes email, and excludes pa
   const response = await fetch(`${baseUrl}/auth/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ nome: '  Usuário Teste ', email: ' User@Example.com ', password: 'senha-segura-1' }),
+    body: JSON.stringify({
+      nome: '  Usuário Teste ',
+      email: ' User@Example.com ',
+      password: 'senha-segura-1',
+      role: 'ADMIN',
+    }),
   });
   const user = await response.json();
 
   assert.equal(response.status, 201);
   assert.equal(user.email, 'user@example.com');
   assert.equal(user.requiresEmailVerification, true);
+  assert.equal(usuarioRecord.role, 'Membro');
   assert.match(user.message, /Enviamos um link de confirmação/);
   assert.equal(user.token, undefined);
   assert.equal(usuarioRecord.emailVerificado, false);
@@ -537,6 +581,257 @@ test('business endpoints reject requests without a valid access token', async ()
   assert.equal((await response.json()).error, 'Sessão inválida ou expirada.');
 });
 
+test('member accounts are forbidden from admin endpoints and financial writes', async () => {
+  adminUsers = [];
+  const listResponse = await fetch(`${baseUrl}/admin/users`);
+  assert.equal(listResponse.status, 403);
+  assert.deepEqual(await listResponse.json(), {
+    error: 'Acesso restrito a administradores.',
+    code: 'FORBIDDEN_ADMIN_ONLY',
+  });
+
+  const roleResponse = await fetch(`${baseUrl}/admin/users/user-2/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'ADMIN' }),
+  });
+  assert.equal(roleResponse.status, 403);
+  assert.equal((await roleResponse.json()).code, 'FORBIDDEN_ADMIN_ONLY');
+
+  const financeResponse = await fetch(`${baseUrl}/finance/transactions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      tipo: 'entrada',
+      descricao: 'Oferta',
+      categoria: 'Contribuições',
+      valor: 10,
+    }),
+  });
+  assert.equal(financeResponse.status, 403);
+  assert.equal((await financeResponse.json()).code, 'FORBIDDEN_ADMIN_ONLY');
+});
+
+test('admin user list returns public fields only', async () => {
+  adminUsers = [
+    {
+      id: 'authenticated-admin-user',
+      nome: 'Admin',
+      email: 'admin@example.com',
+      role: 'ADMIN',
+      emailVerificado: true,
+      createdAt: new Date('2026-11-30T12:00:00.000Z'),
+      passwordHash: 'secret-hash',
+      passwordSalt: 'secret-salt',
+      verificationTokenHash: 'secret-token-hash',
+    },
+    {
+      id: 'user-2',
+      nome: 'Membro',
+      email: 'member@example.com',
+      role: 'Membro',
+      emailVerificado: false,
+      createdAt: new Date('2026-11-29T12:00:00.000Z'),
+      passwordHash: 'another-hash',
+      passwordSalt: 'another-salt',
+      verificationTokenHash: 'another-token-hash',
+    },
+  ];
+  calls.length = 0;
+
+  const response = await fetchAsAdmin(`${baseUrl}/admin/users`);
+  const users = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(users.length, 2);
+  assert.deepEqual(Object.keys(users[0]), [
+    'id',
+    'nome',
+    'email',
+    'role',
+    'emailVerificado',
+    'createdAt',
+  ]);
+  assert.doesNotMatch(JSON.stringify(users), /passwordHash|passwordSalt|verificationTokenHash|secret-hash/);
+  assert.deepEqual(calls.find(([name]) => name === 'usuario.findMany')[1], {
+    select: {
+      id: true,
+      nome: true,
+      email: true,
+      role: true,
+      emailVerificado: true,
+      createdAt: true,
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+});
+
+test('admins can promote verified members but cannot promote unverified accounts', async () => {
+  adminUsers = [
+    {
+      id: 'authenticated-admin-user',
+      nome: 'Admin',
+      email: 'admin@example.com',
+      role: 'ADMIN',
+      emailVerificado: true,
+      createdAt: new Date(),
+    },
+    {
+      id: 'verified-member',
+      nome: 'Verificado',
+      email: 'verified@example.com',
+      role: 'Membro',
+      emailVerificado: true,
+      createdAt: new Date(),
+    },
+    {
+      id: 'unverified-member',
+      nome: 'Pendente',
+      email: 'pending@example.com',
+      role: 'Membro',
+      emailVerificado: false,
+      createdAt: new Date(),
+    },
+  ];
+
+  const promoteResponse = await fetchAsAdmin(`${baseUrl}/admin/users/verified-member/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'ADMIN' }),
+  });
+  assert.equal(promoteResponse.status, 200);
+  assert.equal((await promoteResponse.json()).role, 'ADMIN');
+  assert.equal(adminUsers.find((user) => user.id === 'verified-member').role, 'ADMIN');
+
+  const unverifiedResponse = await fetchAsAdmin(`${baseUrl}/admin/users/unverified-member/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'ADMIN' }),
+  });
+  assert.equal(unverifiedResponse.status, 400);
+  assert.match((await unverifiedResponse.json()).error, /confirmar o e-mail/);
+  assert.equal(adminUsers.find((user) => user.id === 'unverified-member').role, 'Membro');
+
+  const invalidRoleResponse = await fetchAsAdmin(`${baseUrl}/admin/users/verified-member/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'Superuser' }),
+  });
+  assert.equal(invalidRoleResponse.status, 400);
+
+  const missingUserResponse = await fetchAsAdmin(`${baseUrl}/admin/users/missing-user/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'Membro' }),
+  });
+  assert.equal(missingUserResponse.status, 404);
+});
+
+test('last administrator cannot be demoted', async () => {
+  adminUsers = [{
+    id: 'authenticated-admin-user',
+    nome: 'Único Admin',
+    email: 'admin@example.com',
+    role: 'ADMIN',
+    emailVerificado: true,
+    createdAt: new Date(),
+  }];
+
+  const response = await fetchAsAdmin(`${baseUrl}/admin/users/authenticated-admin-user/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'Membro' }),
+  });
+  const body = await response.json();
+  assert.equal(response.status, 400);
+  assert.equal(body.code, 'LAST_ADMIN_PROTECTED');
+  assert.equal(adminUsers[0].role, 'ADMIN');
+});
+
+test('administrator can be demoted when another admin remains', async () => {
+  adminUsers = [
+    {
+      id: 'authenticated-admin-user',
+      nome: 'Admin Um',
+      email: 'admin@example.com',
+      role: 'ADMIN',
+      emailVerificado: true,
+      createdAt: new Date(),
+    },
+    {
+      id: 'admin-two',
+      nome: 'Admin Dois',
+      email: 'admin2@example.com',
+      role: 'ADMIN',
+      emailVerificado: true,
+      createdAt: new Date(),
+    },
+  ];
+
+  const response = await fetchAsAdmin(`${baseUrl}/admin/users/admin-two/role`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ role: 'Membro' }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).role, 'Membro');
+  assert.equal(adminUsers.filter((user) => user.role === 'ADMIN').length, 1);
+
+  const demotedToken = createAccessToken('admin-two');
+  const currentUserResponse = await fetchWithToken(demotedToken, `${baseUrl}/auth/me`);
+  assert.equal((await currentUserResponse.json()).role, 'Membro');
+  const adminOnlyResponse = await fetchWithToken(demotedToken, `${baseUrl}/admin/users`);
+  assert.equal(adminOnlyResponse.status, 403);
+});
+
+test('admin bootstrap dry-run verifies normalized email without writing to the database', async () => {
+  let updateCalled = false;
+  let disconnectCalled = false;
+  const fakePrisma = {
+    $disconnect: async () => { disconnectCalled = true; },
+    $transaction: async (operation, options) => {
+      assert.deepEqual(options, { isolationLevel: 'Serializable' });
+      return operation({
+        usuario: {
+          findUnique: async ({ where }) => {
+            assert.deepEqual(where, { email: 'pending@example.com' });
+            return {
+              id: 'pending-user',
+              email: where.email,
+              role: 'Membro',
+              emailVerificado: false,
+            };
+          },
+          count: async ({ where }) => {
+            assert.deepEqual(where, { role: 'ADMIN' });
+            return 0;
+          },
+          update: async () => { updateCalled = true; },
+        },
+      });
+    },
+  };
+
+  const result = await promoteFirstAdmin('  PENDING@Example.com ', fakePrisma, { dryRun: true });
+  assert.deepEqual(result, {
+    status: 'would-promote',
+    email: 'pending@example.com',
+    emailWillBeVerified: true,
+  });
+  assert.equal(updateCalled, false);
+
+  const cliOutput = [];
+  const cliResult = await runCli(
+    ['--dry-run', ' PENDING@Example.com '],
+    fakePrisma,
+    { log: (message) => cliOutput.push(message), error: (message) => cliOutput.push(message) },
+  );
+  assert.equal(cliResult.status, 'would-promote');
+  assert.match(cliOutput.join('\n'), /seria promovido a ADMIN/);
+  assert.equal(updateCalled, false);
+  assert.equal(disconnectCalled, true);
+});
+
 test('GET /dashboard/summary returns current database metrics and recent records', async () => {
   calls.length = 0;
   const response = await fetch(`${baseUrl}/dashboard/summary`);
@@ -715,8 +1010,13 @@ test('GET /finance/summary rejects malformed month filters', async () => {
 });
 
 test('POST /finance/transactions validates and persists a transaction', async () => {
+  adminUsers = [{
+    id: 'authenticated-admin-user',
+    role: 'ADMIN',
+    emailVerificado: true,
+  }];
   calls.length = 0;
-  const response = await fetch(`${baseUrl}/finance/transactions`, {
+  const response = await fetchAsAdmin(`${baseUrl}/finance/transactions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -740,7 +1040,12 @@ test('POST /finance/transactions validates and persists a transaction', async ()
 });
 
 test('POST /finance/transactions rejects invalid fields and amounts', async () => {
-  const response = await fetch(`${baseUrl}/finance/transactions`, {
+  adminUsers = [{
+    id: 'authenticated-admin-user',
+    role: 'ADMIN',
+    emailVerificado: true,
+  }];
+  const response = await fetchAsAdmin(`${baseUrl}/finance/transactions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ tipo: 'transferencia', descricao: 'Teste', categoria: 'Geral', valor: -10, data: 'invalid' }),

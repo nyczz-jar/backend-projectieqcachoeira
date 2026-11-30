@@ -55,15 +55,29 @@ function requireAuth(prismaClient) {
     try {
       const user = await prismaClient.usuario.findUnique({
         where: { id: tokenPayload.userId },
-        select: { id: true },
+        select: { id: true, role: true, emailVerificado: true },
       });
       if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      if (!user.emailVerificado) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      }
+      req.user = user;
       return next();
     } catch (error) {
       console.error('[AUTH] Failed to validate request session:', error);
       return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
     }
   };
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user?.role !== 'ADMIN') {
+    return res.status(403).json({
+      error: 'Acesso restrito a administradores.',
+      code: 'FORBIDDEN_ADMIN_ONLY',
+    });
+  }
+  return next();
 }
 
 function parseOptionalDate(value) {
@@ -346,6 +360,103 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
   app.use(requireAuth(prismaClient));
 
+  app.get('/admin/users', requireAdmin, async (_req, res) => {
+    try {
+      const users = await prismaClient.usuario.findMany({
+        select: {
+          id: true,
+          nome: true,
+          email: true,
+          role: true,
+          emailVerificado: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      return res.json(users);
+    } catch (error) {
+      console.error('[GET /admin/users] Failed to list users:', error);
+      return res.status(500).json({ error: 'Não foi possível buscar os usuários.' });
+    }
+  });
+
+  app.patch('/admin/users/:id/role', requireAdmin, async (req, res) => {
+    const { role } = req.body || {};
+    if (role !== 'ADMIN' && role !== 'Membro') {
+      return res.status(400).json({ error: 'O perfil deve ser ADMIN ou Membro.' });
+    }
+
+    const publicFields = {
+      id: true,
+      nome: true,
+      email: true,
+      role: true,
+      emailVerificado: true,
+      createdAt: true,
+    };
+    const updateRole = async (transaction) => {
+      const target = await transaction.usuario.findUnique({
+        where: { id: req.params.id },
+        select: publicFields,
+      });
+      if (!target) return { error: 'USER_NOT_FOUND' };
+      if (role === 'ADMIN' && !target.emailVerificado) {
+        return { error: 'EMAIL_NOT_VERIFIED' };
+      }
+      if (target.role === 'ADMIN' && role === 'Membro') {
+        const adminCount = await transaction.usuario.count({ where: { role: 'ADMIN' } });
+        if (adminCount <= 1) return { error: 'LAST_ADMIN_PROTECTED' };
+      }
+
+      const user = await transaction.usuario.update({
+        where: { id: target.id },
+        data: { role },
+        select: publicFields,
+      });
+      return { user };
+    };
+
+    try {
+      let result;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          result = await prismaClient.$transaction(updateRole, { isolationLevel: 'Serializable' });
+          break;
+        } catch (error) {
+          if (error.code !== 'P2034' || attempt === 1) throw error;
+        }
+      }
+
+      if (result.error === 'USER_NOT_FOUND') {
+        return res.status(404).json({ error: 'O usuário não foi encontrado.' });
+      }
+      if (result.error === 'EMAIL_NOT_VERIFIED') {
+        return res.status(400).json({
+          error: 'O usuário precisa confirmar o e-mail antes de ser promovido a Administrador.',
+        });
+      }
+      if (result.error === 'LAST_ADMIN_PROTECTED') {
+        return res.status(400).json({
+          error: 'Não é possível remover o último administrador do sistema.',
+          code: 'LAST_ADMIN_PROTECTED',
+        });
+      }
+      return res.json(result.user);
+    } catch (error) {
+      console.error('[PATCH /admin/users/:id/role] Failed to update user role:', error);
+      if (error.code === 'P2025') {
+        return res.status(404).json({ error: 'O usuário não foi encontrado.' });
+      }
+      if (error.code === 'P2034') {
+        return res.status(409).json({
+          error: 'O perfil mudou durante a operação. Atualize a lista e tente novamente.',
+          code: 'ROLE_UPDATE_CONFLICT',
+        });
+      }
+      return res.status(500).json({ error: 'Não foi possível atualizar o perfil do usuário.' });
+    }
+  });
+
   app.get('/dashboard/summary', async (_req, res) => {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
@@ -587,7 +698,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/finance/transactions', async (req, res) => {
+  app.post('/finance/transactions', requireAdmin, async (req, res) => {
     const body = req.body || {};
     const tipo = typeof body.tipo === 'string' ? body.tipo.trim().toLowerCase() : '';
     const descricao = typeof body.descricao === 'string' ? body.descricao.trim() : '';

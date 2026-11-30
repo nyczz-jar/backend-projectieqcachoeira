@@ -18,6 +18,8 @@ npx prisma generate
 
 Use `npm run dev` durante o desenvolvimento, `npm test` para executar os testes HTTP e `npm run prisma:validate` para validar o schema.
 
+Para inicializar o primeiro administrador, cadastre a conta normalmente e confirme-a por e-mail. Valide o bootstrap sem gravar alterações com `npm run admin:promote -- --dry-run seu-email@dominio.com`; depois execute `npm run admin:promote -- seu-email@dominio.com`. O comando só promove uma conta quando ainda não existe nenhum `ADMIN`; no bootstrap real, uma conta pendente também será marcada como verificada. Após o primeiro administrador, a gestão de perfis deve ser feita pela seção administrativa da aplicação.
+
 No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm install && npm run build` como comando de build e `npm start` como comando de inicialização. Configure `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, as variáveis SMTP e `FRONTEND_URL` nas variáveis do serviço. A migração precisa ser aplicada ao banco de destino com `npx prisma migrate deploy`; ela não é executada automaticamente pelo servidor.
 
 ## Endpoints
