@@ -1,6 +1,8 @@
 const cors = require('cors');
+const { createHash, randomBytes } = require('node:crypto');
 const express = require('express');
 const prisma = require('./lib/prisma');
+const { sendVerificationEmail } = require('./services/emailService');
 const { createAccessToken, verifyAccessToken } = require('./utils/accessToken');
 const { hashPassword, verifyPassword } = require('./utils/passwordHash');
 
@@ -8,6 +10,17 @@ const TRIAGE_STATUSES = ['Pendente', 'Em Atendimento', 'Encaminhado', 'Concluíd
 const INVALID_CREDENTIALS = 'E-mail ou senha inválidos.';
 const DUMMY_PASSWORD_HASH = '0'.repeat(64);
 const DUMMY_PASSWORD_SALT = '0'.repeat(32);
+const VERIFICATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
+const RESEND_MESSAGE = 'Se o e-mail estiver pendente de confirmação, um novo link foi enviado.';
+
+function createVerificationToken() {
+  const rawToken = randomBytes(32).toString('hex');
+  return {
+    rawToken,
+    verificationTokenHash: createHash('sha256').update(rawToken).digest('hex'),
+    verificationExpiresAt: new Date(Date.now() + VERIFICATION_LIFETIME_MS),
+  };
+}
 
 function publicUser(user) {
   return {
@@ -106,7 +119,7 @@ function toJob(record) {
   };
 }
 
-function createApp(prismaClient = prisma) {
+function createApp(prismaClient = prisma, emailService = { sendVerificationEmail }) {
   const app = express();
 
   app.use(cors());
@@ -134,21 +147,52 @@ function createApp(prismaClient = prisma) {
 
     try {
       const existingUser = await prismaClient.usuario.findUnique({ where: { email } });
-      if (existingUser) {
+      if (existingUser?.emailVerificado) {
         return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
       }
 
-      const { passwordHash, passwordSalt } = await hashPassword(password);
-      const user = await prismaClient.usuario.create({
-        data: {
-          ...(nome !== null && nome.trim() ? { nome: nome.trim() } : {}),
-          email,
-          passwordHash,
-          passwordSalt,
-          role: 'Membro',
-        },
+      const verification = createVerificationToken();
+      if (existingUser) {
+        await prismaClient.usuario.update({
+          where: { id: existingUser.id },
+          data: {
+            verificationTokenHash: verification.verificationTokenHash,
+            verificationExpiresAt: verification.verificationExpiresAt,
+          },
+        });
+      } else {
+        const { passwordHash, passwordSalt } = await hashPassword(password);
+        await prismaClient.usuario.create({
+          data: {
+            ...(nome !== null && nome.trim() ? { nome: nome.trim() } : {}),
+            email,
+            passwordHash,
+            passwordSalt,
+            role: 'Membro',
+            emailVerificado: false,
+            verificationTokenHash: verification.verificationTokenHash,
+            verificationExpiresAt: verification.verificationExpiresAt,
+          },
+        });
+      }
+
+      let delivery;
+      try {
+        delivery = await emailService.sendVerificationEmail({ email, rawToken: verification.rawToken });
+      } catch (error) {
+        console.error('[POST /auth/register] Failed to send verification email:', error);
+        return res.status(503).json({
+          error: 'A conta foi criada, mas não foi possível enviar o e-mail. Tente reenviar a confirmação.',
+        });
+      }
+
+      return res.status(201).json({
+        message: delivery?.sent === false
+          ? 'Cadastro realizado, mas o envio de e-mail não está configurado neste ambiente.'
+          : 'Cadastro realizado! Enviamos um link de confirmação para o seu e-mail.',
+        requiresEmailVerification: true,
+        email,
       });
-      return res.status(201).json(publicUser(user));
     } catch (error) {
       if (error.code === 'P2002') {
         return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
@@ -177,6 +221,13 @@ function createApp(prismaClient = prisma) {
       );
       if (!user || !passwordMatches) {
         return res.status(401).json({ error: INVALID_CREDENTIALS });
+      }
+      if (!user.emailVerificado) {
+        return res.status(403).json({
+          error: 'Confirme seu e-mail antes de acessar o sistema.',
+          code: 'EMAIL_NOT_VERIFIED',
+          email: user.email,
+        });
       }
 
       const token = createAccessToken(user.id);
@@ -219,6 +270,78 @@ function createApp(prismaClient = prisma) {
       console.error('[GET /auth/me] Failed to fetch current user:', error);
       return res.status(500).json({ error: 'Não foi possível validar a sessão.' });
     }
+  });
+
+  app.post('/auth/verify-email', async (req, res) => {
+    const token = req.body?.token;
+    if (typeof token !== 'string' || !token.trim()) {
+      return res.status(400).json({ error: 'Informe o token de confirmação.' });
+    }
+
+    const verificationTokenHash = createHash('sha256').update(token).digest('hex');
+    try {
+      const user = await prismaClient.usuario.findUnique({ where: { verificationTokenHash } });
+      if (!user) {
+        return res.status(400).json({ error: 'Link de confirmação inválido ou já utilizado.' });
+      }
+      if (!user.verificationExpiresAt || user.verificationExpiresAt <= new Date()) {
+        return res.status(410).json({
+          error: 'Este link de confirmação expirou. Solicite um novo e-mail.',
+          code: 'EXPIRED',
+        });
+      }
+
+      const updated = await prismaClient.usuario.updateMany({
+        where: {
+          id: user.id,
+          emailVerificado: false,
+          verificationTokenHash,
+          verificationExpiresAt: { gt: new Date() },
+        },
+        data: {
+          emailVerificado: true,
+          verificationTokenHash: null,
+          verificationExpiresAt: null,
+        },
+      });
+      if (updated.count !== 1) {
+        return res.status(400).json({ error: 'Link de confirmação inválido ou já utilizado.' });
+      }
+
+      return res.json({
+        message: 'E-mail confirmado com sucesso! Agora você já pode entrar na plataforma.',
+      });
+    } catch (error) {
+      console.error('[POST /auth/verify-email] Failed to verify email:', error);
+      return res.status(500).json({ error: 'Não foi possível confirmar o e-mail.' });
+    }
+  });
+
+  app.post('/auth/resend-verification', async (req, res) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    try {
+      if (validEmail(email)) {
+        const user = await prismaClient.usuario.findUnique({ where: { email } });
+        if (user && !user.emailVerificado) {
+          const verification = createVerificationToken();
+          await prismaClient.usuario.update({
+            where: { id: user.id },
+            data: {
+              verificationTokenHash: verification.verificationTokenHash,
+              verificationExpiresAt: verification.verificationExpiresAt,
+            },
+          });
+          try {
+            await emailService.sendVerificationEmail({ email, rawToken: verification.rawToken });
+          } catch (error) {
+            console.error('[POST /auth/resend-verification] Failed to send verification email:', error);
+          }
+        }
+      }
+    } catch (error) {
+      console.error('[POST /auth/resend-verification] Failed to process request:', error);
+    }
+    return res.json({ message: RESEND_MESSAGE });
   });
 
   app.use(requireAuth(prismaClient));

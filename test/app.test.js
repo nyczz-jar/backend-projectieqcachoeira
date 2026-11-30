@@ -1,7 +1,9 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { once } = require('node:events');
 const { after, before, test } = require('node:test');
 const { createApp } = require('../src/app');
+const { sendVerificationEmail } = require('../src/services/emailService');
 const { hashPassword, verifyPassword } = require('../src/utils/passwordHash');
 const { createAccessToken } = require('../src/utils/accessToken');
 
@@ -21,8 +23,17 @@ function fetch(url, options = {}) {
 let server;
 let baseUrl;
 let failDatabaseRequests = false;
+let failEmailSend = false;
 let usuarioRecord = null;
 const calls = [];
+const verificationEmails = [];
+const emailService = {
+  sendVerificationEmail: async (message) => {
+    if (failEmailSend) throw new Error('SMTP unavailable');
+    verificationEmails.push(message);
+    return { sent: true };
+  },
+};
 const financialTransaction = {
   id: 1,
   tipo: 'entrada',
@@ -198,7 +209,11 @@ const prisma = {
       if (where.id === 'authenticated-test-user') return { id: where.id };
       calls.push(['usuario.findUnique', where]);
       if (!usuarioRecord) return null;
-      return where.id === usuarioRecord.id || where.email === usuarioRecord.email ? usuarioRecord : null;
+      return where.id === usuarioRecord.id
+        || where.email === usuarioRecord.email
+        || where.verificationTokenHash === usuarioRecord.verificationTokenHash
+          ? usuarioRecord
+          : null;
     },
     create: async ({ data }) => {
       calls.push(['usuario.create', data]);
@@ -216,11 +231,32 @@ const prisma = {
       };
       return usuarioRecord;
     },
+    update: async ({ where, data }) => {
+      calls.push(['usuario.update', where, data]);
+      if (!usuarioRecord || where.id !== usuarioRecord.id) {
+        const error = new Error('Record not found');
+        error.code = 'P2025';
+        throw error;
+      }
+      usuarioRecord = { ...usuarioRecord, ...data, updatedAt: new Date() };
+      return usuarioRecord;
+    },
+    updateMany: async ({ where, data }) => {
+      calls.push(['usuario.updateMany', where, data]);
+      const matches = usuarioRecord
+        && usuarioRecord.id === where.id
+        && usuarioRecord.emailVerificado === where.emailVerificado
+        && usuarioRecord.verificationTokenHash === where.verificationTokenHash
+        && usuarioRecord.verificationExpiresAt > where.verificationExpiresAt.gt;
+      if (!matches) return { count: 0 };
+      usuarioRecord = { ...usuarioRecord, ...data, updatedAt: new Date() };
+      return { count: 1 };
+    },
   },
 };
 
 before(async () => {
-  server = createApp(prisma).listen(0, '127.0.0.1');
+  server = createApp(prisma, emailService).listen(0, '127.0.0.1');
   await once(server, 'listening');
   baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -236,8 +272,37 @@ test('password hashes use a unique salt and verify passwords without storing pla
   await assert.rejects(hashPassword('curta'), /pelo menos 8 caracteres/);
 });
 
+test('email service skips SMTP delivery safely in automated test mode', async () => {
+  const previousEnvironment = {
+    NODE_ENV: process.env.NODE_ENV,
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+  };
+  Object.assign(process.env, {
+    NODE_ENV: 'test',
+    SMTP_HOST: 'smtp.example.test',
+    SMTP_USER: 'test-user',
+    SMTP_PASS: 'test-password',
+  });
+  try {
+    const result = await sendVerificationEmail({
+      email: 'test@example.com',
+      rawToken: 'a'.repeat(64),
+    });
+    assert.deepEqual(result, { sent: false });
+  } finally {
+    for (const [key, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('POST /auth/register validates passwords, normalizes email, and excludes password hashes from responses', async () => {
   usuarioRecord = null;
+  verificationEmails.length = 0;
+  failEmailSend = false;
   const shortPasswordResponse = await fetch(`${baseUrl}/auth/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -254,18 +319,30 @@ test('POST /auth/register validates passwords, normalizes email, and excludes pa
 
   assert.equal(response.status, 201);
   assert.equal(user.email, 'user@example.com');
-  assert.equal(user.nome, 'Usuário Teste');
-  assert.equal(user.role, 'Membro');
+  assert.equal(user.requiresEmailVerification, true);
+  assert.match(user.message, /Enviamos um link de confirmação/);
+  assert.equal(user.token, undefined);
+  assert.equal(usuarioRecord.emailVerificado, false);
   assert.equal(user.passwordHash, undefined);
   assert.equal(user.passwordSalt, undefined);
   assert.notEqual(usuarioRecord.passwordHash, 'senha-segura-1');
   assert.equal(await verifyPassword('senha-segura-1', usuarioRecord.passwordHash, usuarioRecord.passwordSalt), true);
+  assert.equal(verificationEmails.length, 1);
+  assert.equal(verificationEmails[0].email, 'user@example.com');
+  assert.match(verificationEmails[0].rawToken, /^[a-f\d]{64}$/);
+  assert.equal(
+    usuarioRecord.verificationTokenHash,
+    createHash('sha256').update(verificationEmails[0].rawToken).digest('hex'),
+  );
+  const expiresIn = usuarioRecord.verificationExpiresAt.getTime() - Date.now();
+  assert.ok(expiresIn > 0 && expiresIn <= 24 * 60 * 60 * 1000);
 });
 
 test('POST /auth/register returns conflict for an already registered email', async () => {
   usuarioRecord = {
     id: 'user-uuid-1',
     email: 'user@example.com',
+    emailVerificado: true,
     passwordHash: '0'.repeat(64),
     passwordSalt: '0'.repeat(32),
   };
@@ -287,6 +364,7 @@ test('POST /auth/login and GET /auth/me authenticate users with a signed token',
     nome: 'Usuário Teste',
     email: 'user@example.com',
     role: 'ADMIN',
+    emailVerificado: true,
     createdAt: new Date('2026-11-30T12:00:00.000Z'),
     ...hashedPassword,
   };
@@ -323,6 +401,134 @@ test('POST /auth/login and GET /auth/me authenticate users with a signed token',
 
   const noTokenResponse = await globalThis.fetch(`${baseUrl}/auth/me`);
   assert.equal(noTokenResponse.status, 401);
+});
+
+test('POST /auth/login blocks unverified accounts with a resendable verification error', async () => {
+  const password = 'senha-segura-1';
+  const hashedPassword = await hashPassword(password);
+  usuarioRecord = {
+    id: 'user-unverified',
+    email: 'pending@example.com',
+    emailVerificado: false,
+    ...hashedPassword,
+  };
+
+  const response = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'pending@example.com', password }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 403);
+  assert.equal(body.code, 'EMAIL_NOT_VERIFIED');
+  assert.equal(body.email, 'pending@example.com');
+  assert.equal(body.token, undefined);
+});
+
+test('POST /auth/verify-email activates an account, consumes the token, and permits login', async () => {
+  usuarioRecord = null;
+  verificationEmails.length = 0;
+  const registerResponse = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'verify@example.com', password: 'senha-segura-1' }),
+  });
+  assert.equal(registerResponse.status, 201);
+  const rawToken = verificationEmails[0].rawToken;
+
+  const verifyResponse = await fetch(`${baseUrl}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken }),
+  });
+  assert.equal(verifyResponse.status, 200);
+  assert.match((await verifyResponse.json()).message, /E-mail confirmado com sucesso/);
+  assert.equal(usuarioRecord.emailVerificado, true);
+  assert.equal(usuarioRecord.verificationTokenHash, null);
+  assert.equal(usuarioRecord.verificationExpiresAt, null);
+
+  const reusedResponse = await fetch(`${baseUrl}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken }),
+  });
+  assert.equal(reusedResponse.status, 400);
+
+  const loginResponse = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'verify@example.com', password: 'senha-segura-1' }),
+  });
+  assert.equal(loginResponse.status, 200);
+  assert.ok((await loginResponse.json()).token);
+});
+
+test('POST /auth/verify-email rejects missing, invalid, and expired tokens', async () => {
+  const missingResponse = await fetch(`${baseUrl}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(missingResponse.status, 400);
+
+  const rawToken = 'a'.repeat(64);
+  usuarioRecord = {
+    id: 'expired-user',
+    email: 'expired@example.com',
+    emailVerificado: false,
+    verificationTokenHash: createHash('sha256').update(rawToken).digest('hex'),
+    verificationExpiresAt: new Date(Date.now() - 1000),
+  };
+  const expiredResponse = await fetch(`${baseUrl}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken }),
+  });
+  assert.equal(expiredResponse.status, 410);
+  assert.equal((await expiredResponse.json()).code, 'EXPIRED');
+
+  const invalidResponse = await fetch(`${baseUrl}/auth/verify-email`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: 'b'.repeat(64) }),
+  });
+  assert.equal(invalidResponse.status, 400);
+});
+
+test('POST /auth/resend-verification rotates pending tokens with a neutral response', async () => {
+  usuarioRecord = {
+    id: 'pending-user',
+    email: 'pending@example.com',
+    emailVerificado: false,
+    verificationTokenHash: null,
+    verificationExpiresAt: null,
+  };
+  verificationEmails.length = 0;
+
+  const response = await fetch(`${baseUrl}/auth/resend-verification`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: ' PENDING@example.com ' }),
+  });
+  const responseBody = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(responseBody.message, 'Se o e-mail estiver pendente de confirmação, um novo link foi enviado.');
+  assert.equal(verificationEmails.length, 1);
+  assert.equal(verificationEmails[0].email, 'pending@example.com');
+  assert.match(verificationEmails[0].rawToken, /^[a-f\d]{64}$/);
+  assert.equal(
+    usuarioRecord.verificationTokenHash,
+    createHash('sha256').update(verificationEmails[0].rawToken).digest('hex'),
+  );
+
+  const unknownEmailResponse = await fetch(`${baseUrl}/auth/resend-verification`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'unknown@example.com' }),
+  });
+  assert.equal(unknownEmailResponse.status, 200);
+  assert.equal((await unknownEmailResponse.json()).message, responseBody.message);
 });
 
 test('business endpoints reject requests without a valid access token', async () => {

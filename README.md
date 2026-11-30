@@ -6,21 +6,26 @@ API HTTP da aplicação IEQ Cachoeira, construída com Express, Prisma e Postgre
 
 1. Instale as dependências: `npm install`.
 2. Copie `.env.example` para `.env` e informe a `DATABASE_URL` do PostgreSQL.
-3. Crie as tabelas e gere o Prisma Client:
+3. Configure `JWT_SECRET` e as variáveis SMTP (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM`) e `FRONTEND_URL` para habilitar a confirmação por e-mail. No desenvolvimento sem SMTP, o cadastro não falha e o log não inclui endereço nem token; testes usam um serviço de e-mail mockado.
+4. Crie as tabelas e gere o Prisma Client:
 
    ```powershell
 npx prisma migrate deploy
 npx prisma generate
    ```
 
-4. Inicie o servidor com `npm start` (porta `10000` por padrão; use `PORT` para substituí-la).
+5. Inicie o servidor com `npm start` (porta `10000` por padrão; use `PORT` para substituí-la).
 
 Use `npm run dev` durante o desenvolvimento, `npm test` para executar os testes HTTP e `npm run prisma:validate` para validar o schema.
 
-No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm install && npm run build` como comando de build e `npm start` como comando de inicialização. Configure `DATABASE_URL` nas variáveis do serviço. A migração precisa ser aplicada ao banco de destino com `npx prisma migrate deploy`; ela não é executada automaticamente pelo servidor.
+No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm install && npm run build` como comando de build e `npm start` como comando de inicialização. Configure `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, as variáveis SMTP e `FRONTEND_URL` nas variáveis do serviço. A migração precisa ser aplicada ao banco de destino com `npx prisma migrate deploy`; ela não é executada automaticamente pelo servidor.
 
 ## Endpoints
 
+- `POST /auth/register` — cria conta pendente de confirmação e solicita o e-mail de ativação.
+- `POST /auth/verify-email` — confirma a conta usando `{ "token": "..." }`.
+- `POST /auth/resend-verification` — solicita novo link com resposta neutra para evitar enumeração de contas.
+- `POST /auth/login` e `GET /auth/me` — autenticação e consulta da sessão; login é bloqueado até a confirmação do e-mail.
 - `GET /dashboard/summary` — retorna contagens de membros ativos, eventos do mês UTC, triagens pendentes e voluntários distintos com escala futura, mais os três próximos eventos e quatro atividades recentes.
 - `GET /events` — eventos em ordem crescente de data.
 - `POST /events` — cria um evento com `title`, `date` e `location`.
@@ -35,5 +40,7 @@ No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm instal
 - `GET /jobs` e `POST /jobs` — lista e cadastra vagas pendentes de aprovação; título, descrição e requisitos são obrigatórios.
 
 Os endpoints de criação validam os campos obrigatórios e respondem com `400` quando os dados são inválidos. Erros de banco são registrados pelo servidor e respondidos com `500`.
+
+Contas existentes recebem `emailVerificado = false` ao adicionar o campo; elas podem solicitar a confirmação pelo endpoint de reenvio antes de voltar a entrar.
 
 Membros novos usam status `Ativo` por padrão; `POST /members` aceita `Ativo` ou `Inativo`. O relacionamento de triagem usa o campo `Member.id` existente (UUID/String), em vez de alterar a chave de membros persistidos para `Int`. Depois de implantar uma nova migration, aplique-a ao banco de destino com `npx prisma migrate deploy` antes de iniciar a versão que usa os novos modelos.

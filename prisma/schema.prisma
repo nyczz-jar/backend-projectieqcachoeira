@@ -104,6 +104,9 @@ model Usuario {
   passwordHash String
   passwordSalt String
   role         String   @default("Membro")
+  emailVerificado       Boolean   @default(false)
+  verificationTokenHash String?   @unique
+  verificationExpiresAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 }
