@@ -40,7 +40,7 @@ const calls = [];
 const verificationEmails = [];
 const emailService = {
   sendVerificationEmail: async (message) => {
-    if (failEmailSend) throw new Error('SMTP unavailable');
+    if (failEmailSend) throw new Error('Brevo API unavailable');
     verificationEmails.push(message);
     return { sent: true };
   },
@@ -310,19 +310,17 @@ test('password hashes use a unique salt and verify passwords without storing pla
   await assert.rejects(hashPassword('curta'), /pelo menos 8 caracteres/);
 });
 
-test('email service skips SMTP delivery safely in automated test mode', async () => {
+test('email service skips delivery safely in test mode without a Brevo API key', async () => {
   const previousEnvironment = {
     NODE_ENV: process.env.NODE_ENV,
-    SMTP_HOST: process.env.SMTP_HOST,
-    SMTP_USER: process.env.SMTP_USER,
-    SMTP_PASS: process.env.SMTP_PASS,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
   };
-  Object.assign(process.env, {
-    NODE_ENV: 'test',
-    SMTP_HOST: 'smtp.example.test',
-    SMTP_USER: 'test-user',
-    SMTP_PASS: 'test-password',
-  });
+  const originalFetch = globalThis.fetch;
+  process.env.NODE_ENV = 'test';
+  delete process.env.BREVO_API_KEY;
+  globalThis.fetch = async () => {
+    throw new Error('fetch should not be called without a Brevo API key');
+  };
   try {
     const result = await sendVerificationEmail({
       email: 'test@example.com',
@@ -330,6 +328,135 @@ test('email service skips SMTP delivery safely in automated test mode', async ()
     });
     assert.deepEqual(result, { sent: false });
   } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('email service warns and skips delivery without a Brevo API key outside tests', async () => {
+  const previousEnvironment = {
+    NODE_ENV: process.env.NODE_ENV,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+  };
+  const originalWarn = console.warn;
+  const warnings = [];
+  process.env.NODE_ENV = 'development';
+  delete process.env.BREVO_API_KEY;
+  console.warn = (message) => warnings.push(message);
+  try {
+    const result = await sendVerificationEmail({
+      email: 'test@example.com',
+      rawToken: 'a'.repeat(64),
+    });
+    assert.deepEqual(result, { sent: false });
+    assert.match(warnings[0], /BREVO_API_KEY/);
+  } finally {
+    console.warn = originalWarn;
+    for (const [key, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('email service sends the Brevo API payload to the registering user', async () => {
+  const previousEnvironment = {
+    NODE_ENV: process.env.NODE_ENV,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    EMAIL_FROM_NAME: process.env.EMAIL_FROM_NAME,
+    FRONTEND_URL: process.env.FRONTEND_URL,
+  };
+  const originalFetch = globalThis.fetch;
+  Object.assign(process.env, {
+    NODE_ENV: 'test',
+    BREVO_API_KEY: 'test-brevo-key',
+    EMAIL_FROM: 'remetente@gmail.com',
+    EMAIL_FROM_NAME: 'IEQ Cachoeira',
+    FRONTEND_URL: 'https://ieq.example.test/',
+  });
+  let requestUrl;
+  let requestOptions;
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url;
+    requestOptions = options;
+    return { ok: true, status: 201 };
+  };
+
+  try {
+    const result = await sendVerificationEmail({
+      email: 'user@example.com',
+      rawToken: 'verification-token',
+    });
+    const payload = JSON.parse(requestOptions.body);
+    const verificationUrl = 'https://ieq.example.test/?verifyToken=verification-token';
+
+    assert.deepEqual(result, { sent: true });
+    assert.equal(requestUrl, 'https://api.brevo.com/v3/smtp/email');
+    assert.equal(requestOptions.method, 'POST');
+    assert.equal(requestOptions.headers['api-key'], 'test-brevo-key');
+    assert.equal(requestOptions.headers['Content-Type'], 'application/json');
+    assert.equal(requestOptions.headers.Accept, 'application/json');
+    assert.equal(payload.sender.name, 'IEQ Cachoeira');
+    assert.equal(payload.sender.email, 'remetente@gmail.com');
+    assert.deepEqual(payload.to, [{ email: 'user@example.com' }]);
+    assert.equal(payload.subject, 'Verifique seu e-mail — IEQ Cachoeira');
+    assert.ok(payload.htmlContent.includes(`href="${verificationUrl}" style=`));
+    assert.ok(payload.htmlContent.includes('>Verificar e-mail</a>'));
+    assert.ok(payload.htmlContent.includes(verificationUrl));
+    assert.match(payload.htmlContent, /expira em 24 horas/);
+    assert.ok(requestOptions.signal instanceof AbortSignal);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(previousEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
+test('email service reports Brevo HTTP errors and propagates request timeouts', async () => {
+  const previousEnvironment = {
+    NODE_ENV: process.env.NODE_ENV,
+    BREVO_API_KEY: process.env.BREVO_API_KEY,
+    EMAIL_FROM: process.env.EMAIL_FROM,
+    FRONTEND_URL: process.env.FRONTEND_URL,
+  };
+  const originalFetch = globalThis.fetch;
+  Object.assign(process.env, {
+    NODE_ENV: 'test',
+    BREVO_API_KEY: 'test-brevo-key',
+    EMAIL_FROM: 'remetente@gmail.com',
+    FRONTEND_URL: 'https://ieq.example.test',
+  });
+  try {
+    globalThis.fetch = async () => ({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({ message: 'Invalid API key' }),
+    });
+    await assert.rejects(
+      sendVerificationEmail({ email: 'user@example.com', rawToken: 'token' }),
+      /Brevo email API request failed \(401\): Invalid API key/,
+    );
+
+    let timeoutSignal;
+    globalThis.fetch = async (_url, options) => {
+      timeoutSignal = options.signal;
+      const error = new Error('The operation was aborted');
+      error.name = 'TimeoutError';
+      throw error;
+    };
+    await assert.rejects(
+      sendVerificationEmail({ email: 'user@example.com', rawToken: 'token' }),
+      { name: 'TimeoutError' },
+    );
+    assert.ok(timeoutSignal instanceof AbortSignal);
+  } finally {
+    globalThis.fetch = originalFetch;
     for (const [key, value] of Object.entries(previousEnvironment)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
@@ -480,6 +607,16 @@ test('POST /auth/verify-email activates an account, consumes the token, and perm
   });
   assert.equal(registerResponse.status, 201);
   const rawToken = verificationEmails[0].rawToken;
+  assert.equal(usuarioRecord.role, 'Membro');
+  assert.equal(usuarioRecord.emailVerificado, false);
+
+  const blockedLoginResponse = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'verify@example.com', password: 'senha-segura-1' }),
+  });
+  assert.equal(blockedLoginResponse.status, 403);
+  assert.equal((await blockedLoginResponse.json()).code, 'EMAIL_NOT_VERIFIED');
 
   const verifyResponse = await fetch(`${baseUrl}/auth/verify-email`, {
     method: 'POST',
