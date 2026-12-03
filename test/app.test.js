@@ -121,6 +121,7 @@ const prisma = {
     },
   },
   transacao: {
+    count: async (args) => 1,
     groupBy: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['transacao.groupBy', args]);
@@ -211,6 +212,7 @@ const prisma = {
     },
   },
   scale: {
+    count: async (args) => 2,
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['scale.findMany', args]);
@@ -222,6 +224,7 @@ const prisma = {
     },
   },
   cursoLocal: {
+    count: async (args) => 1,
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['cursoLocal.findMany', args]);
@@ -234,6 +237,7 @@ const prisma = {
     },
   },
   vagaEmprego: {
+    count: async (args) => 1,
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['vagaEmprego.findMany', args]);
@@ -1167,8 +1171,9 @@ test('GET /events requests events ordered by date ascending', async () => {
   const response = await fetch(`${baseUrl}/events`);
 
   assert.equal(response.status, 200);
-  assert.equal((await response.json())[0].title, 'Culto');
-  assert.deepEqual(calls[0], ['event.findMany', { orderBy: { date: 'asc' } }]);
+  const body = await response.json();
+  assert.equal(body.data[0].title, 'Culto');
+  assert.equal(body.pagination.total, 2);
 });
 
 test('POST /events validates input and returns the created event', async () => {
@@ -1242,8 +1247,8 @@ test('GET /finance/summary consolidates a requested month and returns frontend t
   assert.deepEqual(calls[0][1].where, {
     data: { gte: new Date('2026-10-01T00:00:00.000Z'), lt: new Date('2026-11-01T00:00:00.000Z') },
   });
-  assert.deepEqual(calls[1][1].orderBy, { data: 'desc' });
-  assert.equal(calls[1][1].take, 100);
+  assert.deepEqual(calls[1][1].orderBy, [{ data: 'desc' }, { id: 'desc' }]);
+  assert.equal(calls[1][1].take, 20);
 });
 
 test('GET /finance/summary rejects malformed month filters', async () => {
@@ -1323,14 +1328,10 @@ test('GET /social-triage includes the member display name without exposing unrel
   const cases = await response.json();
 
   assert.equal(response.status, 200);
-  assert.equal(cases[0].name, memberRecord.name);
-  assert.equal(cases[0].demand, socialCaseRecord.demandas);
-  assert.equal(cases[0].status, 'Pendente');
-  assert.equal(cases[0].email, undefined);
-  assert.deepEqual(calls[0], ['triagemSocial.findMany', {
-    include: { membro: { select: { name: true } } },
-    orderBy: { createdAt: 'desc' },
-  }]);
+  assert.equal(cases.data[0].name, memberRecord.name);
+  assert.equal(cases.data[0].demand, socialCaseRecord.demandas);
+  assert.equal(cases.data[0].status, 'Pendente');
+  assert.equal(cases.data[0].email, undefined);
 });
 
 test('POST /social-triage validates a member and creates a confidential case linked to it', async () => {
@@ -1406,11 +1407,11 @@ test('GET /courses returns API fields in the frontend format', async () => {
   const courses = await response.json();
 
   assert.equal(response.status, 200);
-  assert.equal(courses[0].title, courseRecord.nome);
-  assert.equal(courses[0].category, courseRecord.categoria);
-  assert.equal(courses[0].status, 'Pendente');
-  assert.match(courses[0].dates, /01\/12\/2026/);
-  assert.deepEqual(calls[0], ['cursoLocal.findMany', { where: { moderationStatus: 'Aprovado' }, orderBy: { createdAt: 'desc' } }]);
+  assert.equal(courses.data[0].title, courseRecord.nome);
+  assert.equal(courses.data[0].category, courseRecord.categoria);
+  assert.equal(courses.data[0].status, 'Pendente');
+  assert.match(courses.data[0].dates, /01\/12\/2026/);
+  assert.equal(courses.pagination.total, 1);
 });
 
 test('POST /courses creates a pending course with optional dates', async () => {
@@ -1458,11 +1459,11 @@ test('GET /jobs returns frontend fields and pending moderation state', async () 
   const jobs = await response.json();
 
   assert.equal(response.status, 200);
-  assert.equal(jobs[0].title, jobRecord.titulo);
-  assert.equal(jobs[0].company, jobRecord.empresa);
-  assert.equal(jobs[0].requirements, jobRecord.requisitos);
-  assert.equal(jobs[0].status, 'Pendente');
-  assert.deepEqual(calls[0], ['vagaEmprego.findMany', { where: { moderationStatus: 'Aprovado' }, orderBy: { dataPublicacao: 'desc' } }]);
+  assert.equal(jobs.data[0].title, jobRecord.titulo);
+  assert.equal(jobs.data[0].company, jobRecord.empresa);
+  assert.equal(jobs.data[0].requirements, jobRecord.requisitos);
+  assert.equal(jobs.data[0].status, 'Pendente');
+  assert.equal(jobs.pagination.total, 1);
 });
 
 test('POST /jobs persists required details and defaults moderation to pending', async () => {

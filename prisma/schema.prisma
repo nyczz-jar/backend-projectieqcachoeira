@@ -14,6 +14,8 @@ model Event {
   date      DateTime
   location  String
   createdAt DateTime @default(now())
+
+  @@index([date])
 }
 
 model Activity {
@@ -36,6 +38,9 @@ model Member {
   lgpdAcceptedAt DateTime?
   createdAt    DateTime        @default(now())
   socialTriages TriagemSocial[]
+
+  @@index([name])
+  @@index([status, name])
 }
 
 model Scale {
@@ -47,6 +52,8 @@ model Scale {
   createdAt   DateTime @default(now())
 
   @@index([memberId, date])
+  @@index([date])
+  @@index([volunteer])
 }
 
 model Transacao {
@@ -94,6 +101,8 @@ model CursoLocal {
   updatedAt       DateTime @updatedAt
 
   @@index([statusAprovacao, createdAt])
+  @@index([moderationStatus, createdAt])
+  @@index([nome])
 }
 
 model VagaEmprego {
@@ -113,6 +122,8 @@ model VagaEmprego {
   updatedAt       DateTime @updatedAt
 
   @@index([statusAprovacao, dataPublicacao])
+  @@index([moderationStatus, dataPublicacao])
+  @@index([titulo])
 }
 
 model CourseEnrollment {

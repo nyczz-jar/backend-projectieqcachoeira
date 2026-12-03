@@ -13,6 +13,28 @@ const DUMMY_PASSWORD_SALT = '0'.repeat(32);
 const VERIFICATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const RESEND_MESSAGE = 'Se o e-mail estiver pendente de confirmação, um novo link foi enviado.';
 
+function parsePagination(query = {}) {
+  const page = Number.parseInt(query.page || '1', 10);
+  const limit = Number.parseInt(query.limit || '20', 10);
+  if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return { error: 'page deve ser >= 1 e limit deve estar entre 1 e 100.', code: 'INVALID_PAGINATION' };
+  }
+  return { page, limit, skip: (page - 1) * limit };
+}
+
+function paginatedResponse(data, pagination) {
+  const totalPages = Math.max(1, Math.ceil(pagination.total / pagination.limit));
+  return {
+    data,
+    pagination: {
+      ...pagination,
+      totalPages,
+      hasNext: pagination.page < totalPages,
+      hasPrev: pagination.page > 1,
+    },
+  };
+}
+
 function sendPrismaError(res, error, fallbackMessage) {
   if (error?.code === 'P2002') {
     return res.status(409).json({ error: 'O e-mail informado já está cadastrado.', code: 'DUPLICATE_MEMBER_EMAIL' });
@@ -1033,13 +1055,22 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/events', requirePermission('events:read'), async (_req, res) => {
+  app.get('/events', requirePermission('events:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = {};
+    if (req.query.search) where.title = { contains: req.query.search, mode: 'insensitive' };
+    if (req.query.from || req.query.to) {
+      where.date = {};
+      if (req.query.from) where.date.gte = new Date(req.query.from);
+      if (req.query.to) where.date.lte = new Date(req.query.to);
+    }
     try {
-      const events = await prismaClient.event.findMany({
-        orderBy: { date: 'asc' },
-      });
-
-      res.json(events);
+      const [events, total] = await Promise.all([
+        prismaClient.event.findMany({ where, orderBy: [{ date: 'asc' }, { id: 'asc' }], skip: pagination.skip, take: pagination.limit }),
+        prismaClient.event.count({ where }),
+      ]);
+      return res.json(paginatedResponse(events, { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       console.error('[GET /events] Failed to fetch events:', error);
       res.status(500).json({ error: 'Não foi possível buscar os eventos.' });
@@ -1123,10 +1154,20 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- ROTAS DE MEMBROS --- //
-  app.get('/members', requirePermission('members:read'), async (_req, res) => {
+  app.get('/members', requirePermission('members:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = {};
+    if (req.query.status === 'Ativo' || req.query.status === 'Inativo') where.status = req.query.status;
+    if (req.query.search) where.name = { contains: req.query.search, mode: 'insensitive' };
     try {
-      const members = await prismaClient.member.findMany({ orderBy: { name: 'asc' } });
-      res.json(members);
+      const [members, total] = await prismaClient.member.findMany
+        ? await Promise.all([
+          prismaClient.member.findMany({ where, orderBy: [{ name: 'asc' }, { id: 'asc' }], skip: pagination.skip, take: pagination.limit }),
+          prismaClient.member.count({ where }),
+        ])
+        : [[], 0];
+      return res.json(paginatedResponse(members, { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível buscar os membros.');
     } 
@@ -1205,10 +1246,18 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- ROTAS DE ESCALAS --- //
-  app.get('/scales', requirePermission('scales:read'), async (_req, res) => {
+  app.get('/scales', requirePermission('scales:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = {};
+    if (req.query.memberId) where.memberId = req.query.memberId;
+    if (req.query.search) where.volunteer = { contains: req.query.search, mode: 'insensitive' };
     try {
-      const scales = await prismaClient.scale.findMany({ orderBy: { date: 'asc' } });
-      res.json(scales);
+      const [scales, total] = await Promise.all([
+        prismaClient.scale.findMany({ where, orderBy: [{ date: 'asc' }, { id: 'asc' }], skip: pagination.skip, take: pagination.limit }),
+        prismaClient.scale.count({ where }),
+      ]);
+      return res.json(paginatedResponse(scales, { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       res.status(500).json({ error: 'Não foi possível buscar as escalas.' });
     }
@@ -1258,6 +1307,8 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
   // --- ROTAS FINANCEIRAS --- //
   app.get('/finance/summary', requirePermission('finance:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
     const month = req.query.month;
     let startDate;
     if (month === undefined) {
@@ -1273,9 +1324,16 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
     const endDate = new Date(Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth() + 1, 1));
     const where = { data: { gte: startDate, lt: endDate } };
+    if (req.query.type === 'entrada' || req.query.type === 'saida') where.tipo = req.query.type;
+    if (req.query.category) where.categoria = req.query.category;
+    if (req.query.from || req.query.to) {
+      where.data = {};
+      if (req.query.from) where.data.gte = new Date(req.query.from);
+      if (req.query.to) where.data.lte = new Date(req.query.to);
+    }
 
     try {
-      const [totalsByCategory, transactions] = await Promise.all([
+      const [totalsByCategory, transactions, total] = await Promise.all([
         prismaClient.transacao.groupBy({
           by: ['tipo', 'categoria'],
           where,
@@ -1283,9 +1341,11 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         }),
         prismaClient.transacao.findMany({
           where,
-          orderBy: { data: 'desc' },
-          take: 100,
+          orderBy: [{ data: 'desc' }, { id: 'desc' }],
+          skip: pagination.skip,
+          take: pagination.limit,
         }),
+        prismaClient.transacao.count({ where }),
       ]);
 
       const summary = totalsByCategory.reduce((result, item) => {
@@ -1301,6 +1361,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       return res.json({
         ...summary,
         balance: summary.income - summary.expenses,
+        pagination: paginatedResponse([], { page: pagination.page, limit: pagination.limit, total }).pagination,
         transactions: transactions.map((transaction) => ({
           id: transaction.id,
           title: transaction.descricao,
@@ -1366,13 +1427,21 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
   
   // --- TRIAGEM SOCIAL --- //
-  app.get(['/social-triage', '/social-riage'], requirePermission('triage:read'), async (_req, res) => {
+  app.get(['/social-triage', '/social-riage'], requirePermission('triage:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = {};
+    if (req.query.status && TRIAGE_STATUSES.includes(req.query.status)) where.statusEncaminhamento = req.query.status;
+    if (req.query.search) where.demandas = { contains: req.query.search, mode: 'insensitive' };
     try {
-      const cases = await prismaClient.triagemSocial.findMany({
+      const [cases, total] = await Promise.all([prismaClient.triagemSocial.findMany({
+        where,
         include: { membro: { select: { name: true } } },
-        orderBy: { createdAt: 'desc' },
-      });
-      return res.json(cases.map(toSocialCase));
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: pagination.skip,
+        take: pagination.limit,
+      }), prismaClient.triagemSocial.count({ where })]);
+      return res.json(paginatedResponse(cases.map(toSocialCase), { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       console.error('[GET /social-triage] Failed to fetch social cases:', error);
       return res.status(500).json({ error: 'Não foi possível buscar os casos de triagem.' });
@@ -1462,13 +1531,19 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- EMPREGABILIDADE --- //
-  app.get('/courses', requirePermission('courses:read'), async (_req, res) => {
+  app.get('/courses', requirePermission('courses:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = req.user?.role === 'ADMIN' && req.query.status
+      ? { moderationStatus: req.query.status }
+      : { moderationStatus: 'Aprovado' };
+    if (req.query.search) where.nome = { contains: req.query.search, mode: 'insensitive' };
     try {
-      const courses = await prismaClient.cursoLocal.findMany({
-        where: { moderationStatus: 'Aprovado' },
-        orderBy: { createdAt: 'desc' },
-      });
-      return res.json(courses.map(toCourse));
+      const [courses, total] = await Promise.all([
+        prismaClient.cursoLocal.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: pagination.skip, take: pagination.limit }),
+        prismaClient.cursoLocal.count({ where }),
+      ]);
+      return res.json(paginatedResponse(courses.map(toCourse), { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       console.error('[GET /courses] Failed to fetch courses:', error);
       return res.status(500).json({ error: 'Não foi possível buscar os cursos.' });
@@ -1528,13 +1603,19 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/jobs', requirePermission('jobs:read'), async (_req, res) => {
+  app.get('/jobs', requirePermission('jobs:read'), async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    const where = req.user?.role === 'ADMIN' && req.query.status
+      ? { moderationStatus: req.query.status }
+      : { moderationStatus: 'Aprovado' };
+    if (req.query.search) where.titulo = { contains: req.query.search, mode: 'insensitive' };
     try {
-      const jobs = await prismaClient.vagaEmprego.findMany({
-        where: { moderationStatus: 'Aprovado' },
-        orderBy: { dataPublicacao: 'desc' },
-      });
-      return res.json(jobs.map(toJob));
+      const [jobs, total] = await Promise.all([
+        prismaClient.vagaEmprego.findMany({ where, orderBy: [{ dataPublicacao: 'desc' }, { id: 'desc' }], skip: pagination.skip, take: pagination.limit }),
+        prismaClient.vagaEmprego.count({ where }),
+      ]);
+      return res.json(paginatedResponse(jobs.map(toJob), { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       console.error('[GET /jobs] Failed to fetch jobs:', error);
       return res.status(500).json({ error: 'Não foi possível buscar as vagas.' });
