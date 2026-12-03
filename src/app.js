@@ -446,7 +446,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     try {
       const existingUser = await prismaClient.usuario.findUnique({ where: { email } });
       if (existingUser?.emailVerificado) {
-        return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
+        return res.status(409).json({ error: 'Este e-mail já está cadastrado.', code: 'EMAIL_ALREADY_REGISTERED' });
       }
 
       const verification = createVerificationToken();
@@ -496,10 +496,11 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         email,
       });
     } catch (error) {
-      if (error.code === 'P2002') {
-        return res.status(409).json({ error: 'Este e-mail já está cadastrado.' });
-      }
-      return sendPrismaError(res, error, 'Não foi possível criar a conta.', { errorCode: 'REGISTER_FAILED' });
+      return sendPrismaError(res, error, 'Não foi possível criar a conta.', {
+        conflictMessage: 'Este e-mail já está cadastrado.',
+        conflictCode: 'EMAIL_ALREADY_REGISTERED',
+        errorCode: 'REGISTER_FAILED',
+      });
     }
   });
 
@@ -1045,16 +1046,11 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       return res.json({ ...result.user, role });
     } catch (error) {
       console.error('[PATCH /admin/users/:id/role] Failed to update user role:', error);
-      if (error.code === 'P2025') {
-        return res.status(404).json({ error: 'O usuário não foi encontrado.' });
-      }
-      if (error.code === 'P2034') {
-        return res.status(409).json({
-          error: 'O perfil mudou durante a operação. Atualize a lista e tente novamente.',
-          code: 'ROLE_UPDATE_CONFLICT',
-        });
-      }
-      return sendPrismaError(res, error, 'Não foi possível atualizar o perfil do usuário.');
+      return sendPrismaError(res, error, 'Não foi possível atualizar o perfil do usuário.', {
+        notFoundMessage: 'O usuário não foi encontrado.',
+        conflictMessage: 'O perfil mudou durante a operação. Atualize a lista e tente novamente.',
+        conflictCode: 'ROLE_UPDATE_CONFLICT',
+      });
     }
   });
 
@@ -1972,8 +1968,10 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       });
       return res.status(201).json(enrollment);
     } catch (error) {
-      if (error.code === 'P2002') return res.status(409).json({ error: 'Esta inscrição já existe.', code: 'ENROLLMENT_DUPLICATE' });
-      return sendPrismaError(res, error, 'Não foi possível registrar a inscrição.');
+      return sendPrismaError(res, error, 'Não foi possível registrar a inscrição.', {
+        conflictMessage: 'Esta inscrição já existe.',
+        conflictCode: 'ENROLLMENT_DUPLICATE',
+      });
     }
   });
 
@@ -1988,8 +1986,10 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       });
       return res.status(201).json(application);
     } catch (error) {
-      if (error.code === 'P2002') return res.status(409).json({ error: 'Esta candidatura já existe.', code: 'APPLICATION_DUPLICATE' });
-      return sendPrismaError(res, error, 'Não foi possível registrar a candidatura.');
+      return sendPrismaError(res, error, 'Não foi possível registrar a candidatura.', {
+        conflictMessage: 'Esta candidatura já existe.',
+        conflictCode: 'APPLICATION_DUPLICATE',
+      });
     }
   });
 

@@ -698,7 +698,9 @@ test('POST /auth/register returns conflict for an already registered email', asy
   });
 
   assert.equal(response.status, 409);
-  assert.equal((await response.json()).error, 'Este e-mail já está cadastrado.');
+  const body = await response.json();
+  assert.equal(body.error, 'Este e-mail já está cadastrado.');
+  assert.equal(body.code, 'EMAIL_ALREADY_REGISTERED');
 });
 
 test('POST /auth/login and GET /auth/me authenticate users with a signed token', async () => {
