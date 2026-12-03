@@ -696,7 +696,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
               },
             });
             try {
-              await emailService.sendVerificationEmail({ email, rawToken });
+              await emailService.sendVerificationEmail({ email, rawToken, reset: true });
             } catch (error) {
               console.error('[POST /auth/forgot-password] Failed to send reset email:', error);
             }

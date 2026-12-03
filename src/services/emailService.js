@@ -42,7 +42,7 @@ async function getErrorMessage(response) {
   }
 }
 
-async function sendVerificationEmail({ email, rawToken }) {
+async function sendVerificationEmail({ email, rawToken, reset = false }) {
   const apiKey = process.env.BREVO_API_KEY;
   if (!apiKey) {
     if (process.env.NODE_ENV === 'test') return { sent: false };
@@ -55,7 +55,9 @@ async function sendVerificationEmail({ email, rawToken }) {
   }
 
   const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '');
-  const verificationUrl = `${frontendUrl}/?verifyToken=${encodeURIComponent(rawToken)}`;
+  const verificationUrl = reset
+    ? `${frontendUrl}/?resetToken=${encodeURIComponent(rawToken)}`
+    : `${frontendUrl}/?verifyToken=${encodeURIComponent(rawToken)}`;
   const payload = {
     sender: {
       name: process.env.EMAIL_FROM_NAME || 'IEQ Cachoeira',
