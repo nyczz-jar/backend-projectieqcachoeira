@@ -1,6 +1,6 @@
-const { createHmac, timingSafeEqual } = require('node:crypto');
+const { createHmac, randomUUID, timingSafeEqual } = require('node:crypto');
 
-const TOKEN_LIFETIME_SECONDS = 8 * 60 * 60;
+const DEFAULT_TOKEN_LIFETIME_SECONDS = 15 * 60;
 
 function getSecret() {
   const secret = process.env.JWT_SECRET;
@@ -18,12 +18,14 @@ function sign(value, secret) {
   return createHmac('sha256', secret).update(value).digest('base64url');
 }
 
-function createAccessToken(userId) {
+function createAccessToken(userId, tokenVersion = 0) {
   const secret = getSecret();
   const header = encode({ alg: 'HS256', typ: 'JWT' });
   const payload = encode({
     sub: userId,
-    exp: Math.floor(Date.now() / 1000) + TOKEN_LIFETIME_SECONDS,
+    ver: tokenVersion,
+    jti: randomUUID(),
+    exp: Math.floor(Date.now() / 1000) + Number(process.env.ACCESS_TOKEN_TTL_SECONDS || DEFAULT_TOKEN_LIFETIME_SECONDS),
   });
   const unsignedToken = `${header}.${payload}`;
   return `${unsignedToken}.${sign(unsignedToken, secret)}`;
@@ -55,12 +57,18 @@ function verifyAccessToken(token) {
       || header.typ !== 'JWT'
       || typeof payload.sub !== 'string'
       || !payload.sub
+      || (payload.ver !== undefined && (!Number.isInteger(payload.ver) || payload.ver < 0))
+      || (payload.jti !== undefined && typeof payload.jti !== 'string')
       || !Number.isInteger(payload.exp)
       || payload.exp <= Math.floor(Date.now() / 1000)
     ) {
       return null;
     }
-    return { userId: payload.sub };
+    return {
+      userId: payload.sub,
+      tokenVersion: payload.ver ?? 0,
+      jti: payload.jti ?? null,
+    };
   } catch (_error) {
     return null;
   }

@@ -6,12 +6,108 @@ const { sendVerificationEmail } = require('./services/emailService');
 const { createAccessToken, verifyAccessToken } = require('./utils/accessToken');
 const { hashPassword, verifyPassword } = require('./utils/passwordHash');
 
-const TRIAGE_STATUSES = ['Pendente', 'Em Atendimento', 'Encaminhado', 'Concluído'];
+const TRIAGE_STATUSES = ['Pendente', 'Em Atendimento', 'Aguardando retorno', 'Encaminhado', 'Concluído'];
 const INVALID_CREDENTIALS = 'E-mail ou senha inválidos.';
 const DUMMY_PASSWORD_HASH = '0'.repeat(64);
 const DUMMY_PASSWORD_SALT = '0'.repeat(32);
 const VERIFICATION_LIFETIME_MS = 24 * 60 * 60 * 1000;
 const RESEND_MESSAGE = 'Se o e-mail estiver pendente de confirmação, um novo link foi enviado.';
+
+function sendPrismaError(res, error, fallbackMessage) {
+  if (error?.code === 'P2002') {
+    return res.status(409).json({ error: 'O e-mail informado já está cadastrado.', code: 'DUPLICATE_MEMBER_EMAIL' });
+  }
+  if (error?.code === 'P2025') {
+    return res.status(404).json({ error: 'O registro não foi encontrado.', code: 'NOT_FOUND' });
+  }
+  console.error('[DATABASE] Prisma operation failed:', { code: error?.code || 'UNKNOWN' });
+  return res.status(500).json({ error: fallbackMessage, code: 'DATABASE_ERROR' });
+}
+
+function maskSensitiveAuditValues(values) {
+  if (!values || typeof values !== 'object') return values;
+  const sensitive = new Set(['password', 'passwordHash', 'passwordSalt', 'token', 'refreshToken', 'cpf', 'phone', 'address', 'birthDate']);
+  return Object.fromEntries(Object.entries(values).map(([key, value]) => [
+    key,
+    sensitive.has(key) ? '[ALTERADO]' : value,
+  ]));
+}
+
+async function recordAudit(prismaClient, req, { action, entity, entityId, before, after }) {
+  if (!prismaClient.auditLog?.create) return;
+  await prismaClient.auditLog.create({
+    data: {
+      actorId: req.user?.id || 'anonymous',
+      actorRole: req.user?.role || 'unknown',
+      action,
+      entity,
+      entityId: String(entityId),
+      beforeJson: before ? maskSensitiveAuditValues(before) : null,
+      afterJson: after ? maskSensitiveAuditValues(after) : null,
+      ip: req.ip || null,
+      userAgent: req.get('user-agent') || null,
+    },
+  });
+}
+
+function validateMemberPayload(body, { partial = false } = {}) {
+  const fields = {};
+  const invalidFields = [];
+  const hasOwn = (field) => Object.prototype.hasOwnProperty.call(body, field);
+
+  if (!partial || hasOwn('name')) {
+    if (typeof body.name !== 'string' || !body.name.trim() || body.name.trim().length > 120) {
+      invalidFields.push('name');
+    } else fields.name = body.name.trim();
+  }
+  if (!partial || hasOwn('email')) {
+    if (typeof body.email !== 'string' || !validEmail(body.email)) {
+      invalidFields.push('email');
+    } else fields.email = body.email.trim().toLowerCase();
+  }
+  if (!partial || hasOwn('role')) {
+    if (hasOwn('role') && (typeof body.role !== 'string' || !body.role.trim() || body.role.trim().length > 80)) {
+      invalidFields.push('role');
+    } else if (hasOwn('role')) fields.role = body.role.trim();
+  }
+  if (!partial || hasOwn('status')) {
+    if (hasOwn('status') && !['Ativo', 'Inativo'].includes(body.status)) invalidFields.push('status');
+    else if (hasOwn('status')) fields.status = body.status;
+  }
+  if (hasOwn('phone')) {
+    if (body.phone === null || body.phone === '') {
+      fields.phone = null;
+    } else if (typeof body.phone === 'string') {
+      const digits = body.phone.replace(/\D/g, '');
+      if (!/^\d{10,11}$/.test(digits)) invalidFields.push('phone');
+      else fields.phone = digits;
+    } else invalidFields.push('phone');
+  }
+  if (hasOwn('birthDate')) {
+    if (body.birthDate === null || body.birthDate === '') {
+      fields.birthDate = null;
+    } else if (typeof body.birthDate === 'string') {
+      const date = new Date(body.birthDate);
+      const oldest = new Date('1900-01-01T00:00:00.000Z');
+      if (Number.isNaN(date.getTime()) || date > new Date() || date < oldest) invalidFields.push('birthDate');
+      else fields.birthDate = date;
+    } else invalidFields.push('birthDate');
+  }
+  if (hasOwn('address')) {
+    if (body.address === null) fields.address = null;
+    else if (typeof body.address === 'string' && body.address.trim().length <= 500) fields.address = body.address.trim();
+    else invalidFields.push('address');
+  }
+  if (hasOwn('lgpdAccepted')) {
+    if (typeof body.lgpdAccepted !== 'boolean') invalidFields.push('lgpdAccepted');
+    else fields.lgpdAccepted = body.lgpdAccepted;
+  }
+  const personalDataPresent = fields.birthDate != null || fields.address != null || fields.phone != null;
+  if (personalDataPresent && fields.lgpdAccepted !== true) invalidFields.push('lgpdAccepted');
+  if (fields.lgpdAccepted === true) fields.lgpdAcceptedAt = new Date();
+
+  return { fields, invalidFields };
+}
 
 function createVerificationToken() {
   const rawToken = randomBytes(32).toString('hex');
@@ -55,13 +151,21 @@ function requireAuth(prismaClient) {
     try {
       const user = await prismaClient.usuario.findUnique({
         where: { id: tokenPayload.userId },
-        select: { id: true, role: true, emailVerificado: true },
+        select: { id: true, role: true, emailVerificado: true, tokenVersion: true },
       });
       if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       if (!user.emailVerificado) {
         return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       }
+      if ((tokenPayload.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'TOKEN_VERSION_MISMATCH' });
+      }
+      if (tokenPayload.jti && prismaClient.revokedJti?.findUnique) {
+        const revoked = await prismaClient.revokedJti.findUnique({ where: { jti: tokenPayload.jti } });
+        if (revoked) return res.status(401).json({ error: 'Sessão encerrada.', code: 'TOKEN_REVOKED' });
+      }
       req.user = user;
+      req.tokenPayload = tokenPayload;
       return next();
     } catch (error) {
       console.error('[AUTH] Failed to validate request session:', error);
@@ -78,6 +182,95 @@ function requireAdmin(req, res, next) {
     });
   }
   return next();
+}
+
+function requireVerifiedUser(req, res, next) {
+  if (!req.user?.emailVerificado) {
+    return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'EMAIL_NOT_VERIFIED' });
+  }
+  return next();
+}
+
+const PERMISSIONS = {
+  'events:read': ['ADMIN', 'Membro'],
+  'activities:read': ['ADMIN', 'Membro'],
+  'members:read': ['ADMIN', 'Membro'],
+  'scales:read': ['ADMIN', 'Membro'],
+  'finance:read': ['ADMIN', 'Membro'],
+  'courses:read': ['ADMIN', 'Membro'],
+  'jobs:read': ['ADMIN', 'Membro'],
+  'dashboard:read': ['ADMIN', 'Membro'],
+  'events:create': ['ADMIN'],
+  'members:update': ['ADMIN'],
+  'members:create': ['ADMIN'],
+  'members:inactivate': ['ADMIN'],
+  'scales:create': ['ADMIN'],
+  'triage:read': ['ADMIN'],
+  'triage:create': ['ADMIN'],
+  'triage:update': ['ADMIN'],
+  'courses:moderate': ['ADMIN'],
+  'jobs:moderate': ['ADMIN'],
+  'courses:create': ['ADMIN', 'Membro'],
+  'jobs:create': ['ADMIN', 'Membro'],
+};
+
+const PUBLIC_ROUTES = new Set([
+  'GET /',
+  'POST /auth/register',
+  'POST /auth/login',
+  'POST /auth/verify-email',
+  'POST /auth/resend-verification',
+  'POST /auth/forgot-password',
+  'POST /auth/reset-password',
+  'POST /auth/refresh',
+]);
+
+const DECLARED_PROTECTED_ROUTES = new Set([
+  'GET /auth/me',
+  'POST /auth/change-password',
+  'POST /auth/logout',
+  'POST /auth/logout-all',
+  'GET /admin/users',
+  'PATCH /admin/users/:id/role',
+  'GET /audit-logs',
+  'GET /dashboard/summary',
+  'GET /events',
+  'POST /events',
+  'GET /activities',
+  'POST /activities',
+  'GET /members',
+  'POST /members',
+  'PUT /members/:id',
+  'GET /scales',
+  'POST /scales',
+  'GET /scales/pending-migrations',
+  'GET /finance/summary',
+  'POST /finance/transactions',
+  'GET /social-triage',
+  'GET /social-riage',
+  'POST /social-triage',
+  'PATCH /social-triage/:id',
+  'GET /courses',
+  'POST /courses',
+  'PATCH /courses/:id/moderation',
+  'POST /courses/:id/enrollments',
+  'GET /jobs',
+  'POST /jobs',
+  'PATCH /jobs/:id/moderation',
+  'POST /jobs/:id/applications',
+]);
+
+function requirePermission(permission) {
+  return (req, res, next) => {
+    const allowedRoles = PERMISSIONS[permission];
+    if (!allowedRoles || !allowedRoles.includes(req.user?.role)) {
+      return res.status(403).json({
+        error: 'Você não tem permissão para executar esta operação.',
+        code: 'FORBIDDEN',
+      });
+    }
+    return next();
+  };
 }
 
 function parseOptionalDate(value) {
@@ -135,15 +328,55 @@ function toJob(record) {
 
 function createApp(prismaClient = prisma, emailService = { sendVerificationEmail }) {
   const app = express();
+  if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
 
-  app.use(cors());
+  const allowedOrigins = (process.env.CORS_ORIGINS || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000'))
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+  app.use(cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+      return callback(null, false);
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Accept'],
+  }));
   app.use(express.json({ limit: '1mb' }));
+
+  const rateBuckets = new Map();
+  function rateLimit(kind, limit, windowMs) {
+    if (process.env.NODE_ENV === 'test' && process.env.RATE_LIMIT_ENABLED !== 'true') return (_req, _res, next) => next();
+    return (req, res, next) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+      const key = `${kind}:${ip}:${email}`;
+      const now = Date.now();
+      const bucket = rateBuckets.get(key);
+      const active = bucket && bucket.expiresAt > now
+        ? bucket
+        : { count: 0, expiresAt: now + windowMs };
+      active.count += 1;
+      rateBuckets.set(key, active);
+      if (active.count > limit) {
+        const retryAfter = Math.ceil((active.expiresAt - now) / 1000);
+        res.setHeader('Retry-After', String(retryAfter));
+        return res.status(429).json({
+          error: 'Muitas tentativas. Aguarde antes de tentar novamente.',
+          code: 'RATE_LIMITED',
+        });
+      }
+      return next();
+    };
+  }
 
   app.get('/', (_req, res) => {
     res.json({ status: 'Backend a funcionar perfeitamente!' });
   });
 
-  app.post('/auth/register', async (req, res) => {
+  app.post('/auth/register',
+    rateLimit('register', Number(process.env.REGISTRATION_RATE_LIMIT || 5), Number(process.env.REGISTRATION_RATE_WINDOW_MS || 3600000)),
+    async (req, res) => {
     const body = req.body || {};
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const password = body.password;
@@ -167,9 +400,13 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
       const verification = createVerificationToken();
       if (existingUser) {
+        const { passwordHash, passwordSalt } = await hashPassword(password);
         await prismaClient.usuario.update({
           where: { id: existingUser.id },
           data: {
+            ...(nome !== null && nome.trim() ? { nome: nome.trim() } : {}),
+            passwordHash,
+            passwordSalt,
             verificationTokenHash: verification.verificationTokenHash,
             verificationExpiresAt: verification.verificationExpiresAt,
           },
@@ -216,7 +453,9 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/auth/login', async (req, res) => {
+  app.post('/auth/login',
+    rateLimit('login', Number(process.env.LOGIN_RATE_LIMIT || 5), Number(process.env.LOGIN_RATE_WINDOW_MS || 900000)),
+    async (req, res) => {
     const body = req.body || {};
     const identifier = body.identifier ?? body.usuario ?? body.email;
     const email = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
@@ -228,12 +467,34 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
     try {
       const user = await prismaClient.usuario.findUnique({ where: { email } });
+      if (user?.lockedUntil && user.lockedUntil > new Date()) {
+        const seconds = Math.ceil((user.lockedUntil - new Date()) / 1000);
+        res.setHeader('Retry-After', String(seconds));
+        return res.status(429).json({
+          error: 'Muitas tentativas de login. Tente novamente mais tarde.',
+          code: 'LOGIN_LOCKED',
+        });
+      }
       const passwordMatches = await verifyPassword(
         password,
         user ? user.passwordHash : DUMMY_PASSWORD_HASH,
         user ? user.passwordSalt : DUMMY_PASSWORD_SALT,
       );
       if (!user || !passwordMatches) {
+        if (user && prismaClient.usuario.update) {
+          const failedCount = (user.failedLoginCount || 0) + 1;
+          let lockMinutes = 0;
+          if (failedCount >= 10) lockMinutes = 15;
+          else if (failedCount >= 7) lockMinutes = 5;
+          else if (failedCount >= 5) lockMinutes = 1;
+          await prismaClient.usuario.update({
+            where: { id: user.id },
+            data: {
+              failedLoginCount: failedCount,
+              ...(lockMinutes ? { lockedUntil: new Date(Date.now() + lockMinutes * 60 * 1000) } : {}),
+            },
+          });
+        }
         return res.status(401).json({ error: INVALID_CREDENTIALS });
       }
       if (!user.emailVerificado) {
@@ -244,9 +505,27 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         });
       }
 
-      const token = createAccessToken(user.id);
+      if ((user.failedLoginCount || 0) > 0 || user.lockedUntil) {
+        await prismaClient.usuario.update({
+          where: { id: user.id },
+          data: { failedLoginCount: 0, lockedUntil: null },
+        });
+      }
+      const token = createAccessToken(user.id, user.tokenVersion || 0);
+      let refreshToken;
+      if (prismaClient.refreshToken?.create) {
+        refreshToken = randomBytes(48).toString('hex');
+        await prismaClient.refreshToken.create({
+          data: {
+            userId: user.id,
+            tokenHash: createHash('sha256').update(refreshToken).digest('hex'),
+            expiresAt: new Date(Date.now() + Number(process.env.REFRESH_TOKEN_TTL_SECONDS || 30 * 24 * 60 * 60) * 1000),
+          },
+        });
+      }
       return res.json({
         token,
+        ...(refreshToken ? { refreshToken } : {}),
         user: { id: user.id, nome: user.nome, email: user.email, role: user.role },
       });
     } catch (error) {
@@ -274,6 +553,15 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         where: { id: tokenPayload.userId },
       });
       if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      if (!user.emailVerificado) {
+        return res.status(401).json({
+          error: 'Sessão inválida ou expirada.',
+          code: 'EMAIL_NOT_VERIFIED',
+        });
+      }
+      if ((tokenPayload.tokenVersion ?? 0) !== (user.tokenVersion ?? 0)) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'TOKEN_VERSION_MISMATCH' });
+      }
       return res.json({
         id: user.id,
         nome: user.nome,
@@ -331,7 +619,9 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/auth/resend-verification', async (req, res) => {
+  app.post('/auth/resend-verification',
+    rateLimit('resend', Number(process.env.RESEND_RATE_LIMIT || 3), Number(process.env.RESEND_RATE_WINDOW_MS || 3600000)),
+    async (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     try {
       if (validEmail(email)) {
@@ -358,7 +648,209 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     return res.json({ message: RESEND_MESSAGE });
   });
 
+  app.post('/auth/forgot-password',
+    rateLimit('forgot', Number(process.env.FORGOT_PASSWORD_RATE_LIMIT || 3), Number(process.env.FORGOT_PASSWORD_RATE_WINDOW_MS || 3600000)),
+    async (req, res) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      try {
+        if (validEmail(email)) {
+          const user = await prismaClient.usuario.findUnique({ where: { email } });
+          if (user && user.emailVerificado) {
+            const rawToken = randomBytes(32).toString('hex');
+            const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+            await prismaClient.usuario.update({
+              where: { id: user.id },
+              data: {
+                passwordResetTokenHash: tokenHash,
+                passwordResetExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+              },
+            });
+            try {
+              await emailService.sendVerificationEmail({ email, rawToken });
+            } catch (error) {
+              console.error('[POST /auth/forgot-password] Failed to send reset email:', error);
+            }
+          }
+        }
+      } catch (error) {
+        console.error('[POST /auth/forgot-password] Failed to process request:', error);
+      }
+      return res.json({
+        message: 'Se o e-mail estiver cadastrado e confirmado, enviaremos instruções para redefinir a senha.',
+      });
+    });
+
+  app.post('/auth/reset-password', async (req, res) => {
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    const password = req.body?.password;
+    if (typeof password !== 'string' || password.length < 8) {
+      return res.status(400).json({ error: 'A nova senha deve ter pelo menos 8 caracteres.', code: 'WEAK_PASSWORD' });
+    }
+    if (!token) {
+      return res.status(400).json({ error: 'Informe o token de redefinição.', code: 'RESET_TOKEN_REQUIRED' });
+    }
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    try {
+      const user = await prismaClient.usuario.findUnique({ where: { passwordResetTokenHash: tokenHash } });
+      if (!user || !user.passwordResetExpiresAt || user.passwordResetExpiresAt <= new Date()) {
+        return res.status(400).json({ error: 'Link de redefinição inválido ou expirado.', code: 'INVALID_RESET_TOKEN' });
+      }
+      const { passwordHash, passwordSalt } = await hashPassword(password);
+      await prismaClient.usuario.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          passwordSalt,
+          passwordResetTokenHash: null,
+          passwordResetExpiresAt: null,
+          tokenVersion: (user.tokenVersion || 0) + 1,
+        },
+      });
+      if (prismaClient.refreshToken?.updateMany) {
+        await prismaClient.refreshToken.updateMany({
+          where: { userId: user.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return res.json({ message: 'Senha redefinida com sucesso. Entre novamente.' });
+    } catch (error) {
+      console.error('[POST /auth/reset-password] Failed to reset password:', error);
+      return res.status(500).json({ error: 'Não foi possível redefinir a senha.', code: 'RESET_PASSWORD_FAILED' });
+    }
+  });
+
+  app.post('/auth/refresh', async (req, res) => {
+    const rawToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '';
+    if (!rawToken) return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'REFRESH_TOKEN_REQUIRED' });
+    if (!prismaClient.refreshToken?.findUnique) {
+      return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'REFRESH_NOT_AVAILABLE' });
+    }
+    const tokenHash = createHash('sha256').update(rawToken).digest('hex');
+    try {
+      const stored = await prismaClient.refreshToken.findUnique({ where: { tokenHash } });
+      if (!stored || stored.revokedAt || stored.usedAt || stored.expiresAt <= new Date()) {
+        if (stored) {
+          await prismaClient.refreshToken.updateMany({
+            where: { userId: stored.userId, revokedAt: null },
+            data: { revokedAt: new Date() },
+          });
+        }
+        return res.status(401).json({ error: 'Refresh token inválido ou reutilizado.', code: 'REFRESH_TOKEN_REVOKED' });
+      }
+      const user = await prismaClient.usuario.findUnique({ where: { id: stored.userId } });
+      if (!user || !user.emailVerificado) {
+        return res.status(401).json({ error: 'Sessão inválida ou expirada.', code: 'EMAIL_NOT_VERIFIED' });
+      }
+      await prismaClient.refreshToken.update({
+        where: { id: stored.id },
+        data: { usedAt: new Date() },
+      });
+      const newRawToken = randomBytes(48).toString('hex');
+      const newHash = createHash('sha256').update(newRawToken).digest('hex');
+      await prismaClient.refreshToken.create({
+        data: {
+          userId: user.id,
+          tokenHash: newHash,
+          expiresAt: new Date(Date.now() + Number(process.env.REFRESH_TOKEN_TTL_SECONDS || 30 * 24 * 60 * 60) * 1000),
+        },
+      });
+      return res.json({
+        token: createAccessToken(user.id, user.tokenVersion || 0),
+        refreshToken: newRawToken,
+        user: { id: user.id, nome: user.nome, email: user.email, role: user.role },
+      });
+    } catch (error) {
+      console.error('[POST /auth/refresh] Failed to rotate refresh token:', error);
+      return res.status(500).json({ error: 'Não foi possível renovar a sessão.', code: 'REFRESH_FAILED' });
+    }
+  });
+
   app.use(requireAuth(prismaClient));
+
+  app.post('/auth/change-password', async (req, res) => {
+    const currentPassword = req.body?.currentPassword;
+    const newPassword = req.body?.password;
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || newPassword.length < 8) {
+      return res.status(400).json({
+        error: 'Informe a senha atual e uma nova senha com pelo menos 8 caracteres.',
+        code: 'INVALID_PASSWORD_CHANGE',
+      });
+    }
+    try {
+      const user = await prismaClient.usuario.findUnique({ where: { id: req.user.id } });
+      if (!user) return res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      const matches = await verifyPassword(currentPassword, user.passwordHash, user.passwordSalt);
+      if (!matches) return res.status(400).json({ error: 'A senha atual está incorreta.', code: 'CURRENT_PASSWORD_INVALID' });
+      const samePassword = await verifyPassword(newPassword, user.passwordHash, user.passwordSalt);
+      if (samePassword) return res.status(400).json({ error: 'A nova senha deve ser diferente da atual.', code: 'PASSWORD_REUSED' });
+      const { passwordHash, passwordSalt } = await hashPassword(newPassword);
+      const updated = await prismaClient.usuario.update({
+        where: { id: user.id },
+        data: {
+          passwordHash,
+          passwordSalt,
+          tokenVersion: (user.tokenVersion || 0) + 1,
+          failedLoginCount: 0,
+          lockedUntil: null,
+        },
+      });
+      if (prismaClient.refreshToken?.updateMany) {
+        await prismaClient.refreshToken.updateMany({
+          where: { userId: user.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return res.json({
+        message: 'Senha alterada com sucesso.',
+        token: createAccessToken(user.id, updated.tokenVersion),
+        user: { id: updated.id, nome: updated.nome, email: updated.email, role: updated.role },
+      });
+    } catch (error) {
+      console.error('[POST /auth/change-password] Failed to change password:', error);
+      return res.status(500).json({ error: 'Não foi possível alterar a senha.', code: 'CHANGE_PASSWORD_FAILED' });
+    }
+  });
+
+  app.post('/auth/logout', async (req, res) => {
+    const rawRefresh = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : '';
+    try {
+      if (rawRefresh && prismaClient.refreshToken?.updateMany) {
+        await prismaClient.refreshToken.updateMany({
+          where: { tokenHash: createHash('sha256').update(rawRefresh).digest('hex') },
+          data: { revokedAt: new Date() },
+        });
+      }
+      if (req.tokenPayload?.jti && prismaClient.revokedJti?.create) {
+        const ttl = Number(process.env.ACCESS_TOKEN_TTL_SECONDS || 900);
+        await prismaClient.revokedJti.create({
+          data: { jti: req.tokenPayload.jti, expiresAt: new Date(Date.now() + ttl * 1000) },
+        });
+      }
+      return res.json({ message: 'Sessão encerrada.' });
+    } catch (error) {
+      console.error('[POST /auth/logout] Failed to revoke session:', error);
+      return res.status(500).json({ error: 'Não foi possível encerrar a sessão.', code: 'LOGOUT_FAILED' });
+    }
+  });
+
+  app.post('/auth/logout-all', async (req, res) => {
+    try {
+      await prismaClient.usuario.update({
+        where: { id: req.user.id },
+        data: { tokenVersion: (req.user.tokenVersion || 0) + 1 },
+      });
+      if (prismaClient.refreshToken?.updateMany) {
+        await prismaClient.refreshToken.updateMany({
+          where: { userId: req.user.id, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return res.json({ message: 'Todas as sessões foram encerradas.' });
+    } catch (error) {
+      console.error('[POST /auth/logout-all] Failed to revoke sessions:', error);
+      return res.status(500).json({ error: 'Não foi possível encerrar todas as sessões.', code: 'LOGOUT_ALL_FAILED' });
+    }
+  });
 
   app.get('/admin/users', requireAdmin, async (_req, res) => {
     try {
@@ -380,6 +872,33 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
+  app.get('/audit-logs', requireAdmin, async (req, res) => {
+    const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || '100', 10) || 20));
+    const where = {};
+    if (req.query.entity) where.entity = req.query.entity;
+    if (req.query.actorId) where.actorId = req.query.actorId;
+    if (req.query.entityId) where.entityId = req.query.entityId;
+    if (req.query.from || req.query.to) {
+      where.createdAt = {};
+      if (req.query.from) where.createdAt.gte = new Date(req.query.from);
+      if (req.query.to) where.createdAt.lte = new Date(req.query.to);
+    }
+    try {
+      const [logs, total] = await Promise.all([
+        prismaClient.auditLog.findMany({ where, orderBy: { createdAt: 'desc' }, skip: (page - 1) * limit, take: limit }),
+        prismaClient.auditLog.count({ where }),
+      ]);
+      return res.json({
+        data: logs,
+        pagination: { page, limit, total, totalPages: Math.ceil(total / limit), hasNext: page * limit < total, hasPrev: page > 1 },
+      });
+    } catch (error) {
+      console.error('[GET /audit-logs] Failed to fetch audit logs:', error);
+      return res.status(500).json({ error: 'Não foi possível buscar os registros de auditoria.', code: 'AUDIT_LOG_ERROR' });
+    }
+  });
+
   app.patch('/admin/users/:id/role', requireAdmin, async (req, res) => {
     const { role } = req.body || {};
     if (role !== 'ADMIN' && role !== 'Membro') {
@@ -391,6 +910,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       nome: true,
       email: true,
       role: true,
+      tokenVersion: true,
       emailVerificado: true,
       createdAt: true,
     };
@@ -410,7 +930,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
       const user = await transaction.usuario.update({
         where: { id: target.id },
-        data: { role },
+        data: { role, tokenVersion: (target.tokenVersion || 0) + 1 },
         select: publicFields,
       });
       return { user };
@@ -441,7 +961,14 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
           code: 'LAST_ADMIN_PROTECTED',
         });
       }
-      return res.json(result.user);
+      await recordAudit(prismaClient, req, {
+        action: 'ROLE_UPDATE',
+        entity: 'Usuario',
+        entityId: result.user.id,
+        before: { role: role === 'ADMIN' ? 'Membro' : 'ADMIN' },
+        after: { role },
+      });
+      return res.json({ ...result.user, role });
     } catch (error) {
       console.error('[PATCH /admin/users/:id/role] Failed to update user role:', error);
       if (error.code === 'P2025') {
@@ -457,7 +984,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/dashboard/summary', async (_req, res) => {
+  app.get('/dashboard/summary', requirePermission('dashboard:read'), async (_req, res) => {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
@@ -506,7 +1033,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/events', async (_req, res) => {
+  app.get('/events', requirePermission('events:read'), async (_req, res) => {
     try {
       const events = await prismaClient.event.findMany({
         orderBy: { date: 'asc' },
@@ -519,7 +1046,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/events', async (req, res) => {
+  app.post('/events', requirePermission('events:create'), async (req, res) => {
     const { title, date, location } = req.body || {};
     const eventDate = typeof date === 'string' ? new Date(date) : null;
 
@@ -552,7 +1079,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/activities', async (_req, res) => {
+  app.get('/activities', requirePermission('activities:read'), async (_req, res) => {
     try {
       const activities = await prismaClient.activity.findMany({
         orderBy: { createdAt: 'desc' },
@@ -566,7 +1093,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/activities', async (req, res) => {
+  app.post('/activities', requirePermission('events:create'), async (req, res) => {
     const { description, timeAgo } = req.body || {};
 
     if (
@@ -596,30 +1123,89 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- ROTAS DE MEMBROS --- //
-  app.get('/members', async (_req, res) => {
+  app.get('/members', requirePermission('members:read'), async (_req, res) => {
     try {
       const members = await prismaClient.member.findMany({ orderBy: { name: 'asc' } });
       res.json(members);
     } catch (error) {
-      res.status(500).json({ error: 'Não foi possível buscar os membros.' });
+      return sendPrismaError(res, error, 'Não foi possível buscar os membros.');
     } 
   });
 
-  app.post('/members', async (req, res) => {
+  app.post('/members', requirePermission('members:create'), async (req, res) => {
+    const { fields, invalidFields } = validateMemberPayload(req.body || {});
+    if (
+      invalidFields.length
+      || typeof fields.name !== 'string'
+      || typeof fields.email !== 'string'
+    ) {
+      return res.status(400).json({
+        error: 'Informe campos válidos para o membro.',
+        code: 'VALIDATION_ERROR',
+        fields: [...new Set(invalidFields)],
+      });
+    }
+    if (fields.role === undefined) fields.role = 'Membro';
+    if (fields.status === undefined) fields.status = 'Ativo';
     try {
-      const { name, email, role, status = 'Ativo' } = req.body;
-      if (!['Ativo', 'Inativo'].includes(status)) {
-        return res.status(400).json({ error: 'O status do membro deve ser Ativo ou Inativo.' });
-      }
-      const member = await prismaClient.member.create({ data: { name, email, role, status } });
-      res.status(201).json(member);
+      const member = await prismaClient.member.create({ data: fields });
+      await recordAudit(prismaClient, req, { action: 'CREATE', entity: 'Member', entityId: member.id, after: fields });
+      return res.status(201).json(member);
     } catch (error) {
-      res.status(500).json({ error: 'Não foi possível criar o membro.' });
+      return sendPrismaError(res, error, 'Não foi possível criar o membro.');
+    }
+  });
+
+  app.put('/members/:id', requirePermission('members:update'), async (req, res) => {
+    const { fields, invalidFields } = validateMemberPayload(req.body || {}, { partial: true });
+    if (invalidFields.length) {
+      return res.status(400).json({
+        error: 'Informe campos válidos para o membro.',
+        code: 'VALIDATION_ERROR',
+        fields: [...new Set(invalidFields)],
+      });
+    }
+    if (!Object.keys(fields).length) {
+      return res.status(400).json({
+        error: 'Informe pelo menos um campo para atualizar.',
+        code: 'EMPTY_UPDATE',
+      });
+    }
+    try {
+      if (fields.status === 'Inativo') {
+        const confirmed = req.body?.confirm === true;
+        if (!confirmed && prismaClient.scale?.findMany) {
+          const futureScales = await prismaClient.scale.findMany({
+            where: { memberId: req.params.id, date: { gte: new Date() } },
+            select: { id: true, ministry: true, date: true },
+          });
+          if (futureScales.length) {
+            return res.status(409).json({
+              error: 'O membro possui escalas futuras. Confirme a inativação.',
+              code: 'MEMBER_HAS_FUTURE_SCALES',
+              scales: futureScales,
+            });
+          }
+        }
+      }
+      const member = await prismaClient.member.update({
+        where: { id: req.params.id },
+        data: fields,
+      });
+      await recordAudit(prismaClient, req, {
+        action: fields.status === 'Inativo' ? 'INACTIVATE' : 'UPDATE',
+        entity: 'Member',
+        entityId: member.id,
+        after: fields,
+      });
+      return res.status(200).json(member);
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível atualizar o membro.');
     }
   });
 
   // --- ROTAS DE ESCALAS --- //
-  app.get('/scales', async (_req, res) => {
+  app.get('/scales', requirePermission('scales:read'), async (_req, res) => {
     try {
       const scales = await prismaClient.scale.findMany({ orderBy: { date: 'asc' } });
       res.json(scales);
@@ -628,10 +1214,42 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/scales', async (req, res) => {
+  app.get('/scales/pending-migrations', requireAdmin, async (_req, res) => {
     try {
-      const { ministry, date, volunteer } = req.body;
-      const scale = await prismaClient.scale.create({ data: { ministry, date: new Date(date), volunteer } });
+      const scales = await prismaClient.scale.findMany({
+        where: { memberId: null },
+        orderBy: { date: 'asc' },
+      });
+      return res.json(scales);
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível buscar escalas pendentes.');
+    }
+  });
+
+  app.post('/scales', requirePermission('scales:create'), async (req, res) => {
+    try {
+      const { ministry, date, memberId, volunteer } = req.body;
+      const scaleDate = typeof date === 'string' ? new Date(date) : null;
+      if (typeof ministry !== 'string' || !ministry.trim() || !scaleDate || Number.isNaN(scaleDate.getTime())) {
+        return res.status(400).json({ error: 'Informe ministério e data válida.', code: 'VALIDATION_ERROR', fields: ['ministry', 'date'] });
+      }
+      if (typeof memberId !== 'string' || !memberId.trim()) {
+        return res.status(400).json({ error: 'Informe o membro da escala.', code: 'VALIDATION_ERROR', fields: ['memberId'] });
+      }
+      const member = await prismaClient.member.findUnique({ where: { id: memberId } });
+      if (!member || (member.status || 'Ativo') !== 'Ativo') {
+        return res.status(400).json({ error: 'Selecione um membro ativo existente.', code: 'INVALID_MEMBER' });
+      }
+      const duplicate = await prismaClient.scale.findMany({
+        where: { memberId, date: scaleDate },
+        take: 1,
+      });
+      if (duplicate.length) {
+        return res.status(409).json({ error: 'Este membro já possui uma escala nesse horário.', code: 'SCALE_DUPLICATE' });
+      }
+      const scale = await prismaClient.scale.create({
+        data: { ministry: ministry.trim(), date: scaleDate, memberId, volunteer: member.name || volunteer || 'Voluntário' },
+      });
       res.status(201).json(scale);
     } catch (error) {
       res.status(500).json({ error: 'Não foi possível criar a escala.' });
@@ -639,7 +1257,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- ROTAS FINANCEIRAS --- //
-  app.get('/finance/summary', async (req, res) => {
+  app.get('/finance/summary', requirePermission('finance:read'), async (req, res) => {
     const month = req.query.month;
     let startDate;
     if (month === undefined) {
@@ -748,7 +1366,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
   
   // --- TRIAGEM SOCIAL --- //
-  app.get(['/social-triage', '/social-riage'], async (_req, res) => {
+  app.get(['/social-triage', '/social-riage'], requirePermission('triage:read'), async (_req, res) => {
     try {
       const cases = await prismaClient.triagemSocial.findMany({
         include: { membro: { select: { name: true } } },
@@ -761,7 +1379,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/social-triage', async (req, res) => {
+  app.post('/social-triage', requirePermission('triage:create'), async (req, res) => {
     const body = req.body || {};
     const membroId = body.membroId ?? body.memberId;
     const demandas = typeof body.demandas === 'string' ? body.demandas.trim()
@@ -805,7 +1423,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.patch('/social-triage/:id', async (req, res) => {
+  app.patch('/social-triage/:id', requirePermission('triage:update'), async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isSafeInteger(id) || id < 1) {
       return res.status(400).json({ error: 'Informe um identificador de triagem válido.' });
@@ -844,9 +1462,12 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- EMPREGABILIDADE --- //
-  app.get('/courses', async (_req, res) => {
+  app.get('/courses', requirePermission('courses:read'), async (_req, res) => {
     try {
-      const courses = await prismaClient.cursoLocal.findMany({ orderBy: { createdAt: 'desc' } });
+      const courses = await prismaClient.cursoLocal.findMany({
+        where: { moderationStatus: 'Aprovado' },
+        orderBy: { createdAt: 'desc' },
+      });
       return res.json(courses.map(toCourse));
     } catch (error) {
       console.error('[GET /courses] Failed to fetch courses:', error);
@@ -854,7 +1475,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/courses', async (req, res) => {
+  app.post('/courses', requirePermission('courses:create'), async (req, res) => {
     const body = req.body || {};
     const nome = typeof body.nome === 'string' ? body.nome.trim()
       : typeof body.title === 'string' ? body.title.trim() : '';
@@ -874,6 +1495,9 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         data: {
           nome,
           descricao,
+          moderationStatus: req.user?.role === 'ADMIN' ? 'Aprovado' : 'Pendente',
+          statusAprovacao: req.user?.role === 'ADMIN' ? 'Aprovado' : 'Pendente',
+          createdById: req.user?.id,
           ...(categoria ? { categoria } : {}),
           ...(dataInicio.value ? { dataInicio: dataInicio.value } : {}),
           ...(dataTermino.value ? { dataTermino: dataTermino.value } : {}),
@@ -886,9 +1510,30 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/jobs', async (_req, res) => {
+  app.patch('/courses/:id/moderation', requirePermission('courses:moderate'), async (req, res) => {
+    const status = req.body?.status;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!['Aprovado', 'Rejeitado'].includes(status) || (status === 'Rejeitado' && !reason)) {
+      return res.status(400).json({ error: 'Informe um status válido e o motivo ao rejeitar.', code: 'INVALID_MODERATION' });
+    }
     try {
-      const jobs = await prismaClient.vagaEmprego.findMany({ orderBy: { dataPublicacao: 'desc' } });
+      const course = await prismaClient.cursoLocal.update({
+        where: { id: Number(req.params.id) },
+        data: { moderationStatus: status, statusAprovacao: status, moderatedById: req.user.id, moderatedAt: new Date(), moderationReason: status === 'Rejeitado' ? reason : null },
+      });
+      await recordAudit(prismaClient, req, { action: 'MODERATE', entity: 'CursoLocal', entityId: course.id, after: { moderationStatus: status, moderationReason: reason } });
+      return res.json(toCourse(course));
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível moderar o curso.');
+    }
+  });
+
+  app.get('/jobs', requirePermission('jobs:read'), async (_req, res) => {
+    try {
+      const jobs = await prismaClient.vagaEmprego.findMany({
+        where: { moderationStatus: 'Aprovado' },
+        orderBy: { dataPublicacao: 'desc' },
+      });
       return res.json(jobs.map(toJob));
     } catch (error) {
       console.error('[GET /jobs] Failed to fetch jobs:', error);
@@ -896,7 +1541,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.post('/jobs', async (req, res) => {
+  app.post('/jobs', requirePermission('jobs:create'), async (req, res) => {
     const body = req.body || {};
     const titulo = typeof body.titulo === 'string' ? body.titulo.trim()
       : typeof body.title === 'string' ? body.title.trim() : '';
@@ -912,12 +1557,78 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
     try {
       const job = await prismaClient.vagaEmprego.create({
-        data: { titulo, descricao, requisitos, ...(empresa ? { empresa } : {}) },
+        data: {
+          titulo,
+          descricao,
+          requisitos,
+          moderationStatus: req.user?.role === 'ADMIN' ? 'Aprovado' : 'Pendente',
+          statusAprovacao: req.user?.role === 'ADMIN' ? 'Aprovado' : 'Pendente',
+          createdById: req.user?.id,
+          ...(empresa ? { empresa } : {}),
+        },
       });
       return res.status(201).json(toJob(job));
     } catch (error) {
       console.error('[POST /jobs] Failed to create job:', error);
       return res.status(500).json({ error: 'Não foi possível cadastrar a vaga.' });
+    }
+  });
+
+  app.patch('/jobs/:id/moderation', requirePermission('jobs:moderate'), async (req, res) => {
+    const status = req.body?.status;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!['Aprovado', 'Rejeitado'].includes(status) || (status === 'Rejeitado' && !reason)) {
+      return res.status(400).json({ error: 'Informe um status válido e o motivo ao rejeitar.', code: 'INVALID_MODERATION' });
+    }
+    try {
+      const job = await prismaClient.vagaEmprego.update({
+        where: { id: Number(req.params.id) },
+        data: { moderationStatus: status, statusAprovacao: status, moderatedById: req.user.id, moderatedAt: new Date(), moderationReason: status === 'Rejeitado' ? reason : null },
+      });
+      await recordAudit(prismaClient, req, { action: 'MODERATE', entity: 'VagaEmprego', entityId: job.id, after: { moderationStatus: status, moderationReason: reason } });
+      return res.json(toJob(job));
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível moderar a vaga.');
+    }
+  });
+
+  app.post('/courses/:id/enrollments', async (req, res) => {
+    const memberId = typeof req.body?.memberId === 'string' ? req.body.memberId : req.user.id;
+    if (req.user.role !== 'ADMIN' && memberId !== req.user.id) {
+      return res.status(403).json({ error: 'Você só pode se inscrever em seu próprio nome.', code: 'FORBIDDEN' });
+    }
+    try {
+      const course = await prismaClient.cursoLocal.findUnique({ where: { id: Number(req.params.id) } });
+      if (!course || course.moderationStatus !== 'Aprovado') {
+        return res.status(400).json({ error: 'Só é possível se inscrever em cursos aprovados.', code: 'COURSE_NOT_APPROVED' });
+      }
+      const enrollment = await prismaClient.courseEnrollment.create({
+        data: { courseId: Number(req.params.id), memberId },
+      });
+      return res.status(201).json(enrollment);
+    } catch (error) {
+      if (error.code === 'P2002') return res.status(409).json({ error: 'Esta inscrição já existe.', code: 'ENROLLMENT_DUPLICATE' });
+      return sendPrismaError(res, error, 'Não foi possível registrar a inscrição.');
+    }
+  });
+
+  app.post('/jobs/:id/applications', async (req, res) => {
+    const memberId = typeof req.body?.memberId === 'string' ? req.body.memberId : req.user.id;
+    if (req.user.role !== 'ADMIN' && memberId !== req.user.id) {
+      return res.status(403).json({ error: 'Você só pode se candidatar em seu próprio nome.', code: 'FORBIDDEN' });
+    }
+    try {
+      const job = await prismaClient.vagaEmprego.findUnique({ where: { id: Number(req.params.id) } });
+      if (!job || job.moderationStatus !== 'Aprovado') {
+        return res.status(400).json({ error: 'Só é possível se candidatar em vagas aprovadas.', code: 'JOB_NOT_APPROVED' });
+      }
+      const application = await prismaClient.vacancyApplication.create({
+        data: { jobId: Number(req.params.id), memberId },
+      });
+      return res.status(201).json(application);
+    } catch (error) {
+      if (error.code === 'P2002') return res.status(409).json({ error: 'Esta candidatura já existe.', code: 'APPLICATION_DUPLICATE' });
+      return sendPrismaError(res, error, 'Não foi possível registrar a candidatura.');
     }
   });
 
@@ -945,4 +1656,4 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
 
 
 
-module.exports = { createApp };
+module.exports = { createApp, PUBLIC_ROUTES, DECLARED_PROTECTED_ROUTES, PERMISSIONS, TRIAGE_STATUSES };

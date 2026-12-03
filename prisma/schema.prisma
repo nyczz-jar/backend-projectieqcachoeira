@@ -29,6 +29,11 @@ model Member {
   email        String          @unique
   role         String
   status       String          @default("Ativo")
+  birthDate    DateTime?
+  address      String?
+  phone        String?
+  lgpdAccepted Boolean         @default(false)
+  lgpdAcceptedAt DateTime?
   createdAt    DateTime        @default(now())
   socialTriages TriagemSocial[]
 }
@@ -38,7 +43,10 @@ model Scale {
   ministry    String
   date        DateTime
   volunteer   String
+  memberId    String?
   createdAt   DateTime @default(now())
+
+  @@index([memberId, date])
 }
 
 model Transacao {
@@ -77,6 +85,11 @@ model CursoLocal {
   dataInicio      DateTime?
   dataTermino     DateTime?
   statusAprovacao String   @default("Pendente")
+  moderationStatus String   @default("Pendente")
+  createdById String?
+  moderatedById String?
+  moderatedAt DateTime?
+  moderationReason String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
@@ -91,10 +104,41 @@ model VagaEmprego {
   requisitos      String
   dataPublicacao  DateTime @default(now())
   statusAprovacao String   @default("Pendente")
+  moderationStatus String   @default("Pendente")
+  createdById String?
+  moderatedById String?
+  moderatedAt DateTime?
+  moderationReason String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
   @@index([statusAprovacao, dataPublicacao])
+}
+
+model CourseEnrollment {
+  id        Int      @id @default(autoincrement())
+  memberId  String
+  courseId  Int
+  status    String   @default("Pendente")
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([memberId, courseId])
+  @@index([courseId, status])
+}
+
+model VacancyApplication {
+  id        Int      @id @default(autoincrement())
+  memberId  String
+  jobId     Int
+  status    String   @default("Pendente")
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([memberId, jobId])
+  @@index([jobId, status])
 }
 
 model Usuario {
@@ -104,9 +148,53 @@ model Usuario {
   passwordHash String
   passwordSalt String
   role         String   @default("Membro")
+  tokenVersion Int      @default(0)
+  failedLoginCount Int  @default(0)
+  lockedUntil DateTime?
+  passwordResetTokenHash String? @unique
+  passwordResetExpiresAt DateTime?
   emailVerificado       Boolean   @default(false)
   verificationTokenHash String?   @unique
   verificationExpiresAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model RevokedJti {
+  jti       String   @id
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  actorId   String
+  actorRole String
+  action    String
+  entity    String
+  entityId  String
+  beforeJson Json?
+  afterJson  Json?
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([actorId])
+  @@index([createdAt])
 }

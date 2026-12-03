@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { once } = require('node:events');
 const { after, before, test } = require('node:test');
-const { createApp } = require('../src/app');
+const { createApp, PUBLIC_ROUTES, DECLARED_PROTECTED_ROUTES } = require('../src/app');
 const { sendVerificationEmail } = require('../src/services/emailService');
 const { hashPassword, verifyPassword } = require('../src/utils/passwordHash');
 const { createAccessToken } = require('../src/utils/accessToken');
@@ -11,6 +11,7 @@ const { promoteFirstAdmin, runCli } = require('../scripts/promote-admin');
 process.env.JWT_SECRET = 'test-secret-with-at-least-thirty-two-bytes';
 const testSessionToken = createAccessToken('authenticated-test-user');
 const adminSessionToken = createAccessToken('authenticated-admin-user');
+const memberSessionToken = createAccessToken('authenticated-member-user');
 
 function fetchWithToken(token, url, options = {}) {
   return globalThis.fetch(url, {
@@ -151,6 +152,31 @@ const prisma = {
       calls.push(['member.create', data]);
       return { id: 'new-member-uuid', ...data };
     },
+    findMany: async () => {
+      if (failDatabaseRequests) throw new Error('Database unavailable');
+      return [memberRecord];
+    },
+    update: async ({ where, data }) => {
+      if (failDatabaseRequests) throw new Error('Database unavailable');
+      if (where.id !== memberRecord.id) {
+        const error = new Error('Record not found');
+        error.code = 'P2025';
+        throw error;
+      }
+      if (data.email && data.email !== memberRecord.email) {
+        const duplicate = adminUsers.find((user) => user.email === data.email);
+        if (duplicate) {
+          const error = new Error('Unique constraint failed');
+          error.code = 'P2002';
+          throw error;
+        }
+      }
+      Object.assign(memberRecord, data);
+      if (data.name && socialCaseRecord.membro) {
+        socialCaseRecord.membro.name = data.name;
+      }
+      return { ...memberRecord };
+    },
     findUnique: async ({ where }) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['member.findUnique', where]);
@@ -188,6 +214,10 @@ const prisma = {
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['scale.findMany', args]);
+      if (args?.where?.memberId === memberRecord.id) {
+        return [{ id: 'future-scale-1', ministry: 'Louvor', date: new Date(Date.now() + 86400000) }];
+      }
+      if (args?.where?.memberId) return [];
       return [{ volunteer: 'Ana' }, { volunteer: 'Carlos' }];
     },
   },
@@ -200,7 +230,7 @@ const prisma = {
     create: async ({ data }) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['cursoLocal.create', data]);
-      return { ...courseRecord, ...data, statusAprovacao: 'Pendente' };
+      return { ...courseRecord, ...data, statusAprovacao: data.statusAprovacao || 'Pendente' };
     },
   },
   vagaEmprego: {
@@ -218,14 +248,25 @@ const prisma = {
   usuario: {
     findUnique: async ({ where, select }) => {
       if (!select?.role) calls.push(['usuario.findUnique', where]);
+      if (where.id === 'admin-two') {
+        const demoted = adminUsers.find((candidate) => candidate.id === 'admin-two');
+        if (demoted) {
+          if (!select) return demoted;
+          return Object.fromEntries(Object.keys(select).map((field) => [field, demoted[field]]));
+        }
+      }
       const user = adminUsers.find((candidate) => (
         (where.id && candidate.id === where.id)
         || (where.email && candidate.email === where.email)
         || (where.verificationTokenHash && candidate.verificationTokenHash === where.verificationTokenHash)
       )) || (where.id === 'authenticated-test-user'
-        ? { id: where.id, role: 'Membro', emailVerificado: true }
+          ? { id: where.id, role: 'ADMIN', emailVerificado: true }
         : where.id === 'authenticated-admin-user'
           ? { id: where.id, role: 'ADMIN', emailVerificado: true }
+          : where.id === 'authenticated-member-user'
+            ? { id: where.id, role: 'Membro', emailVerificado: true }
+            : where.id === 'admin-two'
+              ? adminUsers.find((candidate) => candidate.id === 'admin-two') || null
           : usuarioRecord && (
             where.id === usuarioRecord.id
             || where.email === usuarioRecord.email
@@ -536,6 +577,7 @@ test('POST /auth/login and GET /auth/me authenticate users with a signed token',
     email: 'user@example.com',
     role: 'ADMIN',
     emailVerificado: true,
+    tokenVersion: 0,
     createdAt: new Date('2026-11-30T12:00:00.000Z'),
     ...hashedPassword,
   };
@@ -720,14 +762,14 @@ test('business endpoints reject requests without a valid access token', async ()
 
 test('member accounts are forbidden from admin endpoints and financial writes', async () => {
   adminUsers = [];
-  const listResponse = await fetch(`${baseUrl}/admin/users`);
+  const listResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/admin/users`);
   assert.equal(listResponse.status, 403);
   assert.deepEqual(await listResponse.json(), {
     error: 'Acesso restrito a administradores.',
     code: 'FORBIDDEN_ADMIN_ONLY',
   });
 
-  const roleResponse = await fetch(`${baseUrl}/admin/users/user-2/role`, {
+  const roleResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/admin/users/user-2/role`, {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ role: 'ADMIN' }),
@@ -735,7 +777,7 @@ test('member accounts are forbidden from admin endpoints and financial writes', 
   assert.equal(roleResponse.status, 403);
   assert.equal((await roleResponse.json()).code, 'FORBIDDEN_ADMIN_ONLY');
 
-  const financeResponse = await fetch(`${baseUrl}/finance/transactions`, {
+  const financeResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/finance/transactions`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -901,6 +943,7 @@ test('administrator can be demoted when another admin remains', async () => {
       email: 'admin2@example.com',
       role: 'ADMIN',
       emailVerificado: true,
+      tokenVersion: 0,
       createdAt: new Date(),
     },
   ];
@@ -916,9 +959,9 @@ test('administrator can be demoted when another admin remains', async () => {
 
   const demotedToken = createAccessToken('admin-two');
   const currentUserResponse = await fetchWithToken(demotedToken, `${baseUrl}/auth/me`);
-  assert.equal((await currentUserResponse.json()).role, 'Membro');
+  assert.equal(currentUserResponse.status, 401);
   const adminOnlyResponse = await fetchWithToken(demotedToken, `${baseUrl}/admin/users`);
-  assert.equal(adminOnlyResponse.status, 403);
+  assert.equal(adminOnlyResponse.status, 401);
 });
 
 test('admin bootstrap dry-run verifies normalized email without writing to the database', async () => {
@@ -1031,6 +1074,70 @@ test('POST /members persists an active status by default and rejects unknown sta
     body: JSON.stringify({ name: 'Outro', email: 'outro@example.com', role: 'Membro', status: 'Suspenso' }),
   });
   assert.equal(invalidResponse.status, 400);
+});
+
+test('PUT /members/:id updates partial and complete member data', async () => {
+  calls.length = 0;
+  const partialResponse = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'Inativo', confirm: true }),
+  });
+  assert.equal(partialResponse.status, 200);
+  assert.equal((await partialResponse.json()).status, 'Inativo');
+
+  const completeResponse = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Ana Oliveira Atualizada',
+      email: 'ana.atualizada@example.com',
+      phone: '(41) 99999-9999',
+      birthDate: '1990-05-10',
+      address: 'Rua das Flores, 10',
+      lgpdAccepted: true,
+      status: 'Ativo',
+    }),
+  });
+  const complete = await completeResponse.json();
+  assert.equal(completeResponse.status, 200);
+  assert.equal(complete.phone, '41999999999');
+  assert.equal(complete.address, 'Rua das Flores, 10');
+  assert.equal(complete.lgpdAccepted, true);
+  assert.equal(typeof complete.lgpdAcceptedAt, 'string');
+});
+
+test('PUT /members/:id validates members and returns stable not-found and consent errors', async () => {
+  const missingResponse = await fetch(`${baseUrl}/members/missing-member`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'Inativo' }),
+  });
+  assert.equal(missingResponse.status, 404);
+
+  const invalidPhone = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: '123' }),
+  });
+  assert.equal(invalidPhone.status, 400);
+  assert.deepEqual((await invalidPhone.json()).fields, ['phone']);
+
+  const noConsent = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: '41999999999', lgpdAccepted: false }),
+  });
+  assert.equal(noConsent.status, 400);
+  assert.deepEqual((await noConsent.json()).fields, ['lgpdAccepted']);
+
+  const invalidDate = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ birthDate: '1899-01-01' }),
+  });
+  assert.equal(invalidDate.status, 400);
+  assert.deepEqual((await invalidDate.json()).fields, ['birthDate']);
 });
 
 test('GET /dashboard/summary reports database failures as HTTP 500', async () => {
@@ -1303,7 +1410,7 @@ test('GET /courses returns API fields in the frontend format', async () => {
   assert.equal(courses[0].category, courseRecord.categoria);
   assert.equal(courses[0].status, 'Pendente');
   assert.match(courses[0].dates, /01\/12\/2026/);
-  assert.deepEqual(calls[0], ['cursoLocal.findMany', { orderBy: { createdAt: 'desc' } }]);
+  assert.deepEqual(calls[0], ['cursoLocal.findMany', { where: { moderationStatus: 'Aprovado' }, orderBy: { createdAt: 'desc' } }]);
 });
 
 test('POST /courses creates a pending course with optional dates', async () => {
@@ -1323,11 +1430,14 @@ test('POST /courses creates a pending course with optional dates', async () => {
 
   assert.equal(response.status, 201);
   assert.equal(result.title, 'Curso de informática');
-  assert.equal(result.status, 'Pendente');
+  assert.equal(result.status, 'Aprovado');
   assert.deepEqual(calls[0], ['cursoLocal.create', {
     nome: 'Curso de informática',
     descricao: 'Noções básicas.',
     categoria: 'Tecnologia',
+    moderationStatus: 'Aprovado',
+    statusAprovacao: 'Aprovado',
+    createdById: 'authenticated-test-user',
     dataInicio: new Date('2026-12-01T00:00:00.000Z'),
     dataTermino: new Date('2026-12-15T00:00:00.000Z'),
   }]);
@@ -1352,7 +1462,7 @@ test('GET /jobs returns frontend fields and pending moderation state', async () 
   assert.equal(jobs[0].company, jobRecord.empresa);
   assert.equal(jobs[0].requirements, jobRecord.requisitos);
   assert.equal(jobs[0].status, 'Pendente');
-  assert.deepEqual(calls[0], ['vagaEmprego.findMany', { orderBy: { dataPublicacao: 'desc' } }]);
+  assert.deepEqual(calls[0], ['vagaEmprego.findMany', { where: { moderationStatus: 'Aprovado' }, orderBy: { dataPublicacao: 'desc' } }]);
 });
 
 test('POST /jobs persists required details and defaults moderation to pending', async () => {
@@ -1370,12 +1480,15 @@ test('POST /jobs persists required details and defaults moderation to pending', 
   const result = await response.json();
 
   assert.equal(response.status, 201);
-  assert.equal(result.status, 'Pendente');
+  assert.equal(result.status, 'Aprovado');
   assert.deepEqual(calls[0], ['vagaEmprego.create', {
     titulo: 'Auxiliar de estoque',
     descricao: 'Organizar produtos.',
     requisitos: 'Ensino médio.',
     empresa: 'Mercado local',
+    moderationStatus: 'Aprovado',
+    statusAprovacao: 'Aprovado',
+    createdById: 'authenticated-test-user',
   }]);
 });
 
@@ -1411,4 +1524,131 @@ test('returns a descriptive JSON 404 for unknown routes', async () => {
 
   assert.equal(response.status, 404);
   assert.match((await response.json()).error, /GET \/unknown/);
+});
+
+test('repeated unverified registration updates name and password fields', async () => {
+  usuarioRecord = null;
+  adminUsers = [];
+  const first = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ nome: 'Nome antigo', email: 'repeat@example.com', password: 'senha-antiga-1' }),
+  });
+  assert.equal(first.status, 201);
+  const second = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ nome: 'Nome novo', email: 'repeat@example.com', password: 'senha-nova-2' }),
+  });
+  assert.equal(second.status, 201);
+  assert.equal(usuarioRecord.nome, 'Nome novo');
+  assert.notEqual(usuarioRecord.passwordHash, '0'.repeat(64));
+});
+
+test('GET /auth/me rejects an unverified account', async () => {
+  const unverifiedToken = createAccessToken('unverified-session-user');
+  const originalFind = prisma.usuario.findUnique;
+  prisma.usuario.findUnique = async ({ where }) => where.id === 'unverified-session-user'
+    ? { id: where.id, nome: 'Pendente', email: 'pending@example.com', role: 'Membro', emailVerificado: false, tokenVersion: 0 }
+    : originalFind({ where });
+  const response = await fetchWithToken(unverifiedToken, `${baseUrl}/auth/me`);
+  assert.equal(response.status, 401);
+  assert.equal((await response.json()).code, 'EMAIL_NOT_VERIFIED');
+  prisma.usuario.findUnique = originalFind;
+});
+
+test('member inactivation requires confirm when future scales exist', async () => {
+  calls.length = 0;
+  const response = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'Inativo' }),
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, 'MEMBER_HAS_FUTURE_SCALES');
+});
+
+test('route registry declares every public or protected route', () => {
+  const app = createApp(prisma);
+  const routes = [];
+  function walk(stack) {
+    for (const layer of stack || []) {
+      if (layer.route) {
+        const path = Array.isArray(layer.route.path) ? layer.route.path : [layer.route.path];
+        for (const routePath of path) {
+          for (const method of Object.keys(layer.route.methods).filter((item) => item !== '_all')) {
+            routes.push(`${method.toUpperCase()} ${routePath}`);
+          }
+        }
+      }
+    }
+  }
+  walk(app._router?.stack);
+  for (const route of routes) {
+    assert.ok(PUBLIC_ROUTES.has(route) || DECLARED_PROTECTED_ROUTES.has(route), `Rota não declarada: ${route}`);
+  }
+});
+
+test('CORS allows configured origin and blocks unknown origin', async () => {
+  process.env.CORS_ORIGINS = 'https://app.ieq.local';
+  const app = createApp(prisma);
+  const listenServer = app.listen(0);
+  await once(listenServer, 'listening');
+  const url = `http://127.0.0.1:${listenServer.address().port}/`;
+  const allowed = await globalThis.fetch(url, { headers: { Origin: 'https://app.ieq.local' } });
+  assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://app.ieq.local');
+  const blocked = await globalThis.fetch(url, { headers: { Origin: 'https://malicious.example' } });
+  assert.equal(blocked.headers.get('access-control-allow-origin'), null);
+  listenServer.close();
+  await once(listenServer, 'close');
+  delete process.env.CORS_ORIGINS;
+});
+
+test('login rate limit returns 429 with Retry-After', async () => {
+  process.env.RATE_LIMIT_ENABLED = 'true';
+  process.env.LOGIN_RATE_LIMIT = '5';
+  process.env.LOGIN_RATE_WINDOW_MS = '900000';
+  const limitedApp = createApp(prisma);
+  const listenServer = limitedApp.listen(0);
+  await once(listenServer, 'listening');
+  const url = `http://127.0.0.1:${listenServer.address().port}/auth/login`;
+  let last;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    last = await globalThis.fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'rate-limit@example.com', password: 'senha-invalida' }),
+    });
+  }
+  assert.equal(last.status, 429);
+  assert.ok(last.headers.get('retry-after'));
+  listenServer.close();
+  await once(listenServer, 'close');
+  delete process.env.RATE_LIMIT_ENABLED;
+  delete process.env.LOGIN_RATE_LIMIT;
+  delete process.env.LOGIN_RATE_WINDOW_MS;
+});
+
+test('scale migration links exactly one normalized member and reports ambiguity', async () => {
+  const { migrateScaleMembers } = require('../scripts/migrate-scale-members');
+  const members = [
+    { id: 'member-1', name: 'João da Silva' },
+    { id: 'member-2', name: 'Maria Costa' },
+  ];
+  const updates = [];
+  const report = await migrateScaleMembers({
+    scale: {
+      findMany: async () => [
+        { id: 'scale-1', volunteer: '  JOAO DA SILVA ' },
+        { id: 'scale-2', volunteer: 'Maria Costa' },
+        { id: 'scale-3', volunteer: 'Desconhecido' },
+      ],
+      update: async ({ where, data }) => updates.push({ where, data }),
+    },
+    member: { findMany: async () => members },
+  });
+  assert.equal(report.linked, 2);
+  assert.equal(report.ambiguous.length, 0);
+  assert.equal(report.unmatched[0].scaleId, 'scale-3');
+  assert.equal(updates.length, 2);
 });
