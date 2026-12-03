@@ -256,6 +256,7 @@ const DECLARED_PROTECTED_ROUTES = new Set([
   'PATCH /admin/users/:id/role',
   'GET /audit-logs',
   'GET /dashboard/summary',
+  'GET /notifications/summary',
   'GET /events',
   'POST /events',
   'GET /activities',
@@ -274,10 +275,17 @@ const DECLARED_PROTECTED_ROUTES = new Set([
   'PATCH /social-triage/:id',
   'GET /courses',
   'POST /courses',
+  'PUT /courses/:id',
+  'DELETE /courses/:id',
   'PATCH /courses/:id/moderation',
   'POST /courses/:id/enrollments',
+  'GET /courses/:id/enrollments',
+  'PATCH /courses/:id/enrollments/:enrollmentId',
+  'DELETE /courses/:id/enrollments/:enrollmentId',
   'GET /jobs',
   'POST /jobs',
+  'PUT /jobs/:id',
+  'DELETE /jobs/:id',
   'PATCH /jobs/:id/moderation',
   'POST /jobs/:id/applications',
 ]);
@@ -1006,6 +1014,36 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
+  app.get('/notifications/summary', async (_req, res) => {
+    try {
+      const result = { triagesOpen: 0, coursesPending: 0, jobsPending: 0, scalesNext7Days: 0 };
+      if (_req.user.role === 'ADMIN') {
+        const [triagesOpen, coursesPending, jobsPending] = await Promise.all([
+          prismaClient.triagemSocial.count({ where: { statusEncaminhamento: { in: ['Pendente', 'Em Atendimento', 'Aguardando retorno'] } } }),
+          prismaClient.cursoLocal.count({ where: { moderationStatus: 'Pendente' } }),
+          prismaClient.vagaEmprego.count({ where: { moderationStatus: 'Pendente' } }),
+        ]);
+        result.triagesOpen = triagesOpen;
+        result.coursesPending = coursesPending;
+        result.jobsPending = jobsPending;
+      }
+      const now = new Date();
+      const nextWeek = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const member = prismaClient.member.findFirst
+        ? await prismaClient.member.findFirst({ where: { email: _req.user.email } })
+        : null;
+      if (member) {
+        result.scalesNext7Days = await prismaClient.scale.count({
+          where: { memberId: member.id, date: { gte: now, lte: nextWeek } },
+        });
+      }
+      return res.json(result);
+    } catch (error) {
+      console.error('[GET /notifications/summary] Failed:', error);
+      return res.status(500).json({ error: 'Não foi possível buscar notificações.', code: 'NOTIFICATIONS_ERROR' });
+    }
+  });
+
   app.get('/dashboard/summary', requirePermission('dashboard:read'), async (_req, res) => {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
@@ -1585,6 +1623,41 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
+  app.put('/courses/:id', async (req, res) => {
+    try {
+      const course = await prismaClient.cursoLocal.findUnique({ where: { id: Number(req.params.id) } });
+      if (!course) return res.status(404).json({ error: 'Curso não encontrado.', code: 'NOT_FOUND' });
+      if (req.user.role !== 'ADMIN' && (course.createdById !== req.user.id || course.moderationStatus !== 'Pendente')) {
+        return res.status(403).json({ error: 'Só o autor pode editar a própria proposta pendente.', code: 'FORBIDDEN' });
+      }
+      const updated = await prismaClient.cursoLocal.update({
+        where: { id: course.id },
+        data: {
+          ...(typeof req.body?.nome === 'string' ? { nome: req.body.nome.trim() } : {}),
+          ...(typeof req.body?.descricao === 'string' ? { descricao: req.body.descricao.trim() } : {}),
+          ...(typeof req.body?.categoria === 'string' ? { categoria: req.body.categoria.trim() } : {}),
+        },
+      });
+      return res.json(toCourse(updated));
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível editar o curso.');
+    }
+  });
+
+  app.delete('/courses/:id', async (req, res) => {
+    try {
+      const course = await prismaClient.cursoLocal.findUnique({ where: { id: Number(req.params.id) } });
+      if (!course) return res.status(404).json({ error: 'Curso não encontrado.', code: 'NOT_FOUND' });
+      if (req.user.role !== 'ADMIN' && (course.createdById !== req.user.id || course.moderationStatus !== 'Pendente')) {
+        return res.status(403).json({ error: 'Só o autor pode cancelar a própria proposta pendente.', code: 'FORBIDDEN' });
+      }
+      await prismaClient.cursoLocal.update({ where: { id: course.id }, data: { moderationStatus: 'Rejeitado', statusAprovacao: 'Rejeitado', moderationReason: 'Cancelado pelo autor.' } });
+      return res.status(204).send();
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível cancelar o curso.');
+    }
+  });
+
   app.patch('/courses/:id/moderation', requirePermission('courses:moderate'), async (req, res) => {
     const status = req.body?.status;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -1655,6 +1728,42 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
+  app.put('/jobs/:id', async (req, res) => {
+    try {
+      const job = await prismaClient.vagaEmprego.findUnique({ where: { id: Number(req.params.id) } });
+      if (!job) return res.status(404).json({ error: 'Vaga não encontrada.', code: 'NOT_FOUND' });
+      if (req.user.role !== 'ADMIN' && (job.createdById !== req.user.id || job.moderationStatus !== 'Pendente')) {
+        return res.status(403).json({ error: 'Só o autor pode editar a própria proposta pendente.', code: 'FORBIDDEN' });
+      }
+      const updated = await prismaClient.vagaEmprego.update({
+        where: { id: job.id },
+        data: {
+          ...(typeof req.body?.titulo === 'string' ? { titulo: req.body.titulo.trim() } : {}),
+          ...(typeof req.body?.descricao === 'string' ? { descricao: req.body.descricao.trim() } : {}),
+          ...(typeof req.body?.requisitos === 'string' ? { requisitos: req.body.requisitos.trim() } : {}),
+          ...(typeof req.body?.empresa === 'string' ? { empresa: req.body.empresa.trim() } : {}),
+        },
+      });
+      return res.json(toJob(updated));
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível editar a vaga.');
+    }
+  });
+
+  app.delete('/jobs/:id', async (req, res) => {
+    try {
+      const job = await prismaClient.vagaEmprego.findUnique({ where: { id: Number(req.params.id) } });
+      if (!job) return res.status(404).json({ error: 'Vaga não encontrada.', code: 'NOT_FOUND' });
+      if (req.user.role !== 'ADMIN' && (job.createdById !== req.user.id || job.moderationStatus !== 'Pendente')) {
+        return res.status(403).json({ error: 'Só o autor pode cancelar a própria proposta pendente.', code: 'FORBIDDEN' });
+      }
+      await prismaClient.vagaEmprego.update({ where: { id: job.id }, data: { moderationStatus: 'Rejeitado', statusAprovacao: 'Rejeitado', moderationReason: 'Cancelado pelo autor.' } });
+      return res.status(204).send();
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível cancelar a vaga.');
+    }
+  });
+
   app.patch('/jobs/:id/moderation', requirePermission('jobs:moderate'), async (req, res) => {
     const status = req.body?.status;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -1710,6 +1819,48 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     } catch (error) {
       if (error.code === 'P2002') return res.status(409).json({ error: 'Esta candidatura já existe.', code: 'APPLICATION_DUPLICATE' });
       return sendPrismaError(res, error, 'Não foi possível registrar a candidatura.');
+    }
+  });
+
+  app.get('/courses/:id/enrollments', requireAdmin, async (req, res) => {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
+    try {
+      const [data, total] = await Promise.all([
+        prismaClient.courseEnrollment.findMany({ where: { courseId: Number(req.params.id) }, skip: pagination.skip, take: pagination.limit }),
+        prismaClient.courseEnrollment.count({ where: { courseId: Number(req.params.id) } }),
+      ]);
+      return res.json(paginatedResponse(data, { page: pagination.page, limit: pagination.limit, total }));
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível buscar inscrições.');
+    }
+  });
+
+  app.patch('/courses/:id/enrollments/:enrollmentId', requireAdmin, async (req, res) => {
+    const allowed = ['Pendente', 'Confirmada', 'Lista de espera', 'Cancelada'];
+    if (!allowed.includes(req.body?.status)) return res.status(400).json({ error: 'Status de inscrição inválido.', code: 'INVALID_ENROLLMENT_STATUS' });
+    try {
+      const enrollment = await prismaClient.courseEnrollment.update({
+        where: { id: Number(req.params.enrollmentId) },
+        data: { status: req.body.status, ...(typeof req.body.note === 'string' ? { note: req.body.note } : {}) },
+      });
+      return res.json(enrollment);
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível atualizar a inscrição.');
+    }
+  });
+
+  app.delete('/courses/:id/enrollments/:enrollmentId', async (req, res) => {
+    try {
+      const enrollment = await prismaClient.courseEnrollment.findUnique({ where: { id: Number(req.params.enrollmentId) } });
+      if (!enrollment) return res.status(404).json({ error: 'Inscrição não encontrada.', code: 'NOT_FOUND' });
+      if (req.user.role !== 'ADMIN' && enrollment.memberId !== req.user.id) {
+        return res.status(403).json({ error: 'Você só pode cancelar a própria inscrição.', code: 'FORBIDDEN' });
+      }
+      await prismaClient.courseEnrollment.update({ where: { id: enrollment.id }, data: { status: 'Cancelada' } });
+      return res.status(204).send();
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível cancelar a inscrição.');
     }
   });
 

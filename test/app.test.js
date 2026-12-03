@@ -1569,6 +1569,16 @@ test('member inactivation requires confirm when future scales exist', async () =
   assert.equal((await response.json()).code, 'MEMBER_HAS_FUTURE_SCALES');
 });
 
+test('notifications summary returns profile counts', async () => {
+  const response = await fetchAsAdmin(`${baseUrl}/notifications/summary`);
+  assert.equal(response.status, 200);
+  const summary = await response.json();
+  assert.equal(typeof summary.triagesOpen, 'number');
+  assert.equal(typeof summary.coursesPending, 'number');
+  assert.equal(typeof summary.jobsPending, 'number');
+  assert.equal(typeof summary.scalesNext7Days, 'number');
+});
+
 test('route registry declares every public or protected route', () => {
   const app = createApp(prisma);
   const routes = [];
