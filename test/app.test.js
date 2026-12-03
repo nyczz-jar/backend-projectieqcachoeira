@@ -330,28 +330,46 @@ const prisma = {
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['cursoLocal.findMany', args]);
-      return [courseRecord];
+      return args.where.OR
+        ? [{ ...courseRecord, moderationStatus: 'Pendente', createdById: 'authenticated-member-user' }]
+        : [courseRecord];
     },
     create: async ({ data }) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['cursoLocal.create', data]);
       return { ...courseRecord, ...data, statusAprovacao: data.statusAprovacao || 'Pendente' };
     },
-    findUnique: async ({ where }) => (where.id === 1 ? { ...courseRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null),
+    findUnique: async ({ where }) => {
+      if (where.id === 2) return { ...courseRecord, id: 2, moderationStatus: 'Pendente', statusAprovacao: 'Pendente', createdById: 'authenticated-member-user' };
+      return where.id === 1 ? { ...courseRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null;
+    },
+    update: async ({ where, data }) => {
+      calls.push(['cursoLocal.update', { where, data }]);
+      return { ...courseRecord, id: where.id, ...data, statusAprovacao: data.statusAprovacao || 'Pendente' };
+    },
   },
   vagaEmprego: {
     count: async (args) => 1,
     findMany: async (args) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['vagaEmprego.findMany', args]);
-      return [jobRecord];
+      return args.where.OR
+        ? [{ ...jobRecord, moderationStatus: 'Pendente', createdById: 'authenticated-member-user' }]
+        : [jobRecord];
     },
     create: async ({ data }) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['vagaEmprego.create', data]);
       return { ...jobRecord, ...data };
     },
-    findUnique: async ({ where }) => (where.id === 1 ? { ...jobRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null),
+    findUnique: async ({ where }) => {
+      if (where.id === 2) return { ...jobRecord, id: 2, moderationStatus: 'Pendente', statusAprovacao: 'Pendente', createdById: 'authenticated-member-user' };
+      return where.id === 1 ? { ...jobRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null;
+    },
+    update: async ({ where, data }) => {
+      calls.push(['vagaEmprego.update', { where, data }]);
+      return { ...jobRecord, id: where.id, ...data, statusAprovacao: data.statusAprovacao || 'Pendente' };
+    },
   },
   usuario: {
     findUnique: async ({ where, select }) => {
@@ -1454,6 +1472,12 @@ test('course enrollment ownership comes from the authenticated account and suppo
   assert.equal(updateResponse.status, 200);
   assert.equal((await updateResponse.json()).status, 'Rejeitada');
   assert.ok(auditRecords.some((entry) => entry.action === 'COURSE_ENROLLMENT_UPDATE'));
+
+  const cancelResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/courses/1/enrollments/${created.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(cancelResponse.status, 204);
+  assert.equal(courseEnrollmentRecords[0].status, 'Cancelada');
 });
 
 test('GET /activities requests the ten most recent activities', async () => {
@@ -1672,6 +1696,80 @@ test('GET /courses returns API fields in the frontend format', async () => {
   assert.equal(courses.data[0].status, 'Pendente');
   assert.match(courses.data[0].dates, /01\/12\/2026/);
   assert.equal(courses.pagination.total, 1);
+});
+
+test('authors can read, edit and cancel only their own pending course and job proposals', async () => {
+  calls.length = 0;
+  const courseListResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/courses`);
+  const courses = await courseListResponse.json();
+  assert.equal(courseListResponse.status, 200);
+  assert.equal(courses.data[0].canEdit, true);
+  assert.deepEqual(calls.find(([name]) => name === 'cursoLocal.findMany')[1].where, {
+    OR: [
+      { moderationStatus: 'Aprovado' },
+      { moderationStatus: 'Pendente', createdById: 'authenticated-member-user' },
+    ],
+  });
+  const previousAdminUsers = adminUsers;
+  const otherMemberToken = createAccessToken('another-member-user');
+  adminUsers = [...adminUsers, { id: 'another-member-user', role: 'Membro', emailVerificado: true }];
+  try {
+    const deniedCourseEdit = await fetchWithToken(otherMemberToken, `${baseUrl}/courses/2`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ nome: 'Tentativa alheia' }),
+    });
+    assert.equal(deniedCourseEdit.status, 403);
+    const deniedJobCancel = await fetchWithToken(otherMemberToken, `${baseUrl}/jobs/2`, { method: 'DELETE' });
+    assert.equal(deniedJobCancel.status, 403);
+  } finally {
+    adminUsers = previousAdminUsers;
+  }
+
+  const courseUpdateResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/courses/2`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      nome: 'Curso atualizado',
+      categoria: 'Tecnologia',
+      descricao: 'Descrição atualizada',
+      dataInicio: '2026-12-05',
+      dataTermino: '2026-12-15',
+    }),
+  });
+  assert.equal(courseUpdateResponse.status, 200);
+  assert.equal((await courseUpdateResponse.json()).title, 'Curso atualizado');
+  const courseUpdate = calls.find(([name]) => name === 'cursoLocal.update')[1];
+  assert.equal(courseUpdate.data.dataInicio.toISOString(), '2026-12-05T00:00:00.000Z');
+  assert.equal(courseUpdate.data.dataTermino.toISOString(), '2026-12-15T00:00:00.000Z');
+
+  const courseCancelResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/courses/2`, { method: 'DELETE' });
+  assert.equal(courseCancelResponse.status, 204);
+  assert.equal(calls.filter(([name]) => name === 'cursoLocal.update').at(-1)[1].data.moderationStatus, 'Rejeitado');
+
+  calls.length = 0;
+  const jobListResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/jobs`);
+  const jobs = await jobListResponse.json();
+  assert.equal(jobListResponse.status, 200);
+  assert.equal(jobs.data[0].canEdit, true);
+  assert.deepEqual(calls.find(([name]) => name === 'vagaEmprego.findMany')[1].where, {
+    OR: [
+      { moderationStatus: 'Aprovado' },
+      { moderationStatus: 'Pendente', createdById: 'authenticated-member-user' },
+    ],
+  });
+
+  const jobUpdateResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/jobs/2`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ titulo: 'Vaga atualizada', empresa: 'Empresa local', descricao: 'Descrição', requisitos: 'Experiência' }),
+  });
+  assert.equal(jobUpdateResponse.status, 200);
+  assert.equal((await jobUpdateResponse.json()).title, 'Vaga atualizada');
+
+  const jobCancelResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/jobs/2`, { method: 'DELETE' });
+  assert.equal(jobCancelResponse.status, 204);
+  assert.equal(calls.filter(([name]) => name === 'vagaEmprego.update').at(-1)[1].data.moderationStatus, 'Rejeitado');
 });
 
 test('POST /courses creates a pending course with optional dates', async () => {

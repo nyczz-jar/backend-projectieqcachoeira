@@ -1702,16 +1702,20 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   app.get('/courses', requirePermission('courses:read'), async (req, res) => {
     const pagination = parsePagination(req.query);
     if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
-    const where = req.user?.role === 'ADMIN' && req.query.status
-      ? { moderationStatus: req.query.status }
-      : { moderationStatus: 'Aprovado' };
+    const where = req.user?.role === 'ADMIN'
+      ? req.query.status ? { moderationStatus: req.query.status } : { moderationStatus: 'Aprovado' }
+      : { OR: [{ moderationStatus: 'Aprovado' }, { moderationStatus: 'Pendente', createdById: req.user.id }] };
     if (req.query.search) where.nome = { contains: req.query.search, mode: 'insensitive' };
     try {
       const [courses, total] = await Promise.all([
         prismaClient.cursoLocal.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], skip: pagination.skip, take: pagination.limit }),
         prismaClient.cursoLocal.count({ where }),
       ]);
-      return res.json(paginatedResponse(courses.map(toCourse), { page: pagination.page, limit: pagination.limit, total }));
+      const results = courses.map((course) => ({
+        ...toCourse(course),
+        canEdit: req.user?.role !== 'ADMIN' && course.createdById === req.user?.id && course.moderationStatus === 'Pendente',
+      }));
+      return res.json(paginatedResponse(results, { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível buscar os cursos.');
     }
@@ -1745,7 +1749,10 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
           ...(dataTermino.value ? { dataTermino: dataTermino.value } : {}),
         },
       });
-      return res.status(201).json(toCourse(course));
+      return res.status(201).json({
+        ...toCourse(course),
+        canEdit: req.user?.role !== 'ADMIN',
+      });
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível cadastrar o curso.');
     }
@@ -1758,15 +1765,28 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
       if (req.user.role !== 'ADMIN' && (course.createdById !== req.user.id || course.moderationStatus !== 'Pendente')) {
         return res.status(403).json({ error: 'Só o autor pode editar a própria proposta pendente.', code: 'FORBIDDEN' });
       }
+      const body = req.body || {};
+      const hasStartDate = Object.prototype.hasOwnProperty.call(body, 'dataInicio');
+      const hasEndDate = Object.prototype.hasOwnProperty.call(body, 'dataTermino');
+      const startDate = hasStartDate ? parseOptionalDate(body.dataInicio) : { value: course.dataInicio };
+      const endDate = hasEndDate ? parseOptionalDate(body.dataTermino) : { value: course.dataTermino };
+      if (startDate.error || endDate.error || (startDate.value && endDate.value && endDate.value < startDate.value)) {
+        return res.status(400).json({ error: 'Informe datas válidas, com término posterior ao início.' });
+      }
       const updated = await prismaClient.cursoLocal.update({
         where: { id: course.id },
         data: {
-          ...(typeof req.body?.nome === 'string' ? { nome: req.body.nome.trim() } : {}),
-          ...(typeof req.body?.descricao === 'string' ? { descricao: req.body.descricao.trim() } : {}),
-          ...(typeof req.body?.categoria === 'string' ? { categoria: req.body.categoria.trim() } : {}),
+          ...(typeof body.nome === 'string' ? { nome: body.nome.trim() } : {}),
+          ...(typeof body.descricao === 'string' ? { descricao: body.descricao.trim() } : {}),
+          ...(typeof body.categoria === 'string' ? { categoria: body.categoria.trim() } : {}),
+          ...(hasStartDate ? { dataInicio: startDate.value } : {}),
+          ...(hasEndDate ? { dataTermino: endDate.value } : {}),
         },
       });
-      return res.json(toCourse(updated));
+      return res.json({
+        ...toCourse(updated),
+        canEdit: req.user?.role !== 'ADMIN',
+      });
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível editar o curso.');
     }
@@ -1807,16 +1827,20 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   app.get('/jobs', requirePermission('jobs:read'), async (req, res) => {
     const pagination = parsePagination(req.query);
     if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
-    const where = req.user?.role === 'ADMIN' && req.query.status
-      ? { moderationStatus: req.query.status }
-      : { moderationStatus: 'Aprovado' };
+    const where = req.user?.role === 'ADMIN'
+      ? req.query.status ? { moderationStatus: req.query.status } : { moderationStatus: 'Aprovado' }
+      : { OR: [{ moderationStatus: 'Aprovado' }, { moderationStatus: 'Pendente', createdById: req.user.id }] };
     if (req.query.search) where.titulo = { contains: req.query.search, mode: 'insensitive' };
     try {
       const [jobs, total] = await Promise.all([
         prismaClient.vagaEmprego.findMany({ where, orderBy: [{ dataPublicacao: 'desc' }, { id: 'desc' }], skip: pagination.skip, take: pagination.limit }),
         prismaClient.vagaEmprego.count({ where }),
       ]);
-      return res.json(paginatedResponse(jobs.map(toJob), { page: pagination.page, limit: pagination.limit, total }));
+      const results = jobs.map((job) => ({
+        ...toJob(job),
+        canEdit: req.user?.role !== 'ADMIN' && job.createdById === req.user?.id && job.moderationStatus === 'Pendente',
+      }));
+      return res.json(paginatedResponse(results, { page: pagination.page, limit: pagination.limit, total }));
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível buscar as vagas.');
     }
@@ -1848,7 +1872,10 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
           ...(empresa ? { empresa } : {}),
         },
       });
-      return res.status(201).json(toJob(job));
+      return res.status(201).json({
+        ...toJob(job),
+        canEdit: req.user?.role !== 'ADMIN',
+      });
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível cadastrar a vaga.');
     }
@@ -1870,7 +1897,10 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
           ...(typeof req.body?.empresa === 'string' ? { empresa: req.body.empresa.trim() } : {}),
         },
       });
-      return res.json(toJob(updated));
+      return res.json({
+        ...toJob(updated),
+        canEdit: req.user?.role !== 'ADMIN',
+      });
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível editar a vaga.');
     }
