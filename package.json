@@ -14,7 +14,7 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "build": "prisma generate",
+    "build": "prisma generate && prisma migrate deploy",
     "test": "node --test test/app.test.js",
     "prisma:generate": "prisma generate",
     "prisma:migrate": "prisma migrate deploy",

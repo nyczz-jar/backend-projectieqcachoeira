@@ -1,4 +1,4 @@
-const { createHmac, randomUUID, timingSafeEqual } = require('node:crypto');
+ const { createHmac, randomUUID, timingSafeEqual } = require('node:crypto');
 
 const DEFAULT_TOKEN_LIFETIME_SECONDS = 15 * 60;
 

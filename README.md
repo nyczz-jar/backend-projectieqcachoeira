@@ -7,12 +7,14 @@ API HTTP da aplicação IEQ Cachoeira, construída com Express, Prisma e Postgre
 1. Instale as dependências: `npm install`.
 2. Copie `.env.example` para `.env` e informe a `DATABASE_URL` do PostgreSQL.
 3. Configure `JWT_SECRET`, `BREVO_API_KEY`, `EMAIL_FROM` (um remetente Gmail validado), `EMAIL_FROM_NAME` e `FRONTEND_URL` para habilitar a confirmação por e-mail via API HTTP da Brevo. Sem `BREVO_API_KEY`, o servidor registra um aviso e o cadastro não falha; testes usam um serviço de e-mail mockado.
-4. Crie as tabelas e gere o Prisma Client:
+4. Gere o Prisma Client e aplique as migrations:
 
    ```powershell
-npx prisma migrate deploy
-npx prisma generate
+npm run build
    ```
+
+   Em um banco existente sem histórico Prisma, registre a migration de baseline uma única vez antes do primeiro deploy:
+   `npx prisma migrate resolve --applied 20261031190000_baseline_existing_neon`.
 
 5. Inicie o servidor com `npm start` (porta `10000` por padrão; use `PORT` para substituí-la).
 
@@ -20,7 +22,7 @@ Use `npm run dev` durante o desenvolvimento, `npm test` para executar os testes 
 
 Para inicializar o primeiro administrador, cadastre a conta normalmente e confirme-a por e-mail. Valide o bootstrap sem gravar alterações com `npm run admin:promote -- --dry-run seu-email@dominio.com`; depois execute `npm run admin:promote -- seu-email@dominio.com`. O comando só promove uma conta quando ainda não existe nenhum `ADMIN`; no bootstrap real, uma conta pendente também será marcada como verificada. Após o primeiro administrador, a gestão de perfis deve ser feita pela seção administrativa da aplicação.
 
-No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm install && npm run build` como comando de build e `npm start` como comando de inicialização. Configure `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME` e `FRONTEND_URL` nas variáveis do serviço. A migração precisa ser aplicada ao banco de destino com `npx prisma migrate deploy`; ela não é executada automaticamente pelo servidor.
+No Render, conecte o repositório `backend-projectieqcachoeira`; use `npm install && npm run build` como comando de build e `npm start` como comando de inicialização. O build gera o Prisma Client e aplica as migrations pendentes ao banco de destino usando `DIRECT_URL` quando configurada. Configure `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `BREVO_API_KEY`, `EMAIL_FROM`, `EMAIL_FROM_NAME` e `FRONTEND_URL` nas variáveis do serviço. Para bancos existentes sem histórico Prisma, registre o baseline uma única vez antes do primeiro deploy.
 
 ## Endpoints
 

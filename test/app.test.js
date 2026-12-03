@@ -39,6 +39,12 @@ let usuarioRecord = null;
 let adminUsers = [];
 const calls = [];
 const verificationEmails = [];
+const refreshTokenRecords = [];
+const auditRecords = [];
+const eventEnrollmentRecords = [];
+const courseEnrollmentRecords = [];
+const vacancyApplicationRecords = [];
+let nextRefreshTokenId = 1;
 const emailService = {
   sendVerificationEmail: async (message) => {
     if (failEmailSend) throw new Error('Brevo API unavailable');
@@ -102,6 +108,7 @@ const prisma = {
       calls.push(['event.findMany', args]);
       return [{ id: 'event-1', title: 'Culto', date: new Date(Date.now() + 86400000), location: 'Templo' }];
     },
+    findUnique: async ({ where }) => (where.id === 'event-1' ? { id: 'event-1', title: 'Culto', date: new Date(Date.now() + 86400000), location: 'Templo' } : null),
     create: async ({ data }) => {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['event.create', data]);
@@ -140,6 +147,28 @@ const prisma = {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['transacao.create', data]);
       return { id: 2, ...data, createdAt: new Date('2026-10-27T12:00:00.000Z') };
+    },
+  },
+  auditLog: {
+    create: async ({ data }) => {
+      auditRecords.push(data);
+      return { id: `audit-${auditRecords.length}`, ...data };
+    },
+  },
+  refreshToken: {
+    create: async ({ data }) => {
+      const record = { id: `refresh-${nextRefreshTokenId++}`, ...data, revokedAt: null, usedAt: null };
+      refreshTokenRecords.push(record);
+      return record;
+    },
+    findUnique: async ({ where }) => refreshTokenRecords.find((record) => record.tokenHash === where.tokenHash) || null,
+    updateMany: async ({ where, data }) => {
+      const matches = refreshTokenRecords.filter((record) => Object.entries(where).every(([key, expected]) => {
+        if (key === 'expiresAt' && expected?.gt) return record.expiresAt > expected.gt;
+        return record[key] === expected;
+      }));
+      matches.forEach((record) => Object.assign(record, data));
+      return { count: matches.length };
     },
   },
   member: {
@@ -223,6 +252,79 @@ const prisma = {
       return [{ volunteer: 'Ana' }, { volunteer: 'Carlos' }];
     },
   },
+  eventEnrollment: {
+    create: async ({ data }) => {
+      const record = { id: eventEnrollmentRecords.length + 1, status: 'Pendente', ...data };
+      eventEnrollmentRecords.push(record);
+      return record;
+    },
+    findMany: async ({ where }) => eventEnrollmentRecords
+      .filter((record) => record.eventId === where.eventId)
+      .map((record) => ({ ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } })),
+    count: async ({ where }) => eventEnrollmentRecords.filter((record) => record.eventId === where.eventId).length,
+    findUnique: async ({ where, include }) => {
+      const record = eventEnrollmentRecords.find((item) => item.id === where.id);
+      if (!record) return null;
+      return include ? { ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } } : record;
+    },
+    updateMany: async ({ where, data }) => {
+      const matches = eventEnrollmentRecords.filter((record) => record.id === where.id && record.eventId === where.eventId);
+      matches.forEach((record) => Object.assign(record, data));
+      return { count: matches.length };
+    },
+    update: async ({ where, data }) => {
+      const record = eventEnrollmentRecords.find((item) => item.id === where.id);
+      Object.assign(record, data);
+      return record;
+    },
+  },
+  courseEnrollment: {
+    create: async ({ data }) => {
+      const record = { id: courseEnrollmentRecords.length + 1, status: 'Pendente', ...data };
+      courseEnrollmentRecords.push(record);
+      return record;
+    },
+    findMany: async ({ where }) => courseEnrollmentRecords
+      .filter((record) => record.courseId === where.courseId)
+      .map((record) => ({ ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } })),
+    count: async ({ where }) => courseEnrollmentRecords.filter((record) => record.courseId === where.courseId).length,
+    findUnique: async ({ where, include }) => {
+      const record = courseEnrollmentRecords.find((item) => item.id === where.id);
+      if (!record) return null;
+      return include ? { ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } } : record;
+    },
+    updateMany: async ({ where, data }) => {
+      const matches = courseEnrollmentRecords.filter((record) => record.id === where.id && record.courseId === where.courseId);
+      matches.forEach((record) => Object.assign(record, data));
+      return { count: matches.length };
+    },
+    update: async ({ where, data }) => {
+      const record = courseEnrollmentRecords.find((item) => item.id === where.id);
+      Object.assign(record, data);
+      return record;
+    },
+  },
+  vacancyApplication: {
+    create: async ({ data }) => {
+      const record = { id: vacancyApplicationRecords.length + 1, status: 'Pendente', ...data };
+      vacancyApplicationRecords.push(record);
+      return record;
+    },
+    findMany: async ({ where }) => vacancyApplicationRecords
+      .filter((record) => record.jobId === where.jobId)
+      .map((record) => ({ ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } })),
+    count: async ({ where }) => vacancyApplicationRecords.filter((record) => record.jobId === where.jobId).length,
+    findUnique: async ({ where, include }) => {
+      const record = vacancyApplicationRecords.find((item) => item.id === where.id);
+      if (!record) return null;
+      return include ? { ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } } : record;
+    },
+    updateMany: async ({ where, data }) => {
+      const matches = vacancyApplicationRecords.filter((record) => record.id === where.id && record.jobId === where.jobId);
+      matches.forEach((record) => Object.assign(record, data));
+      return { count: matches.length };
+    },
+  },
   cursoLocal: {
     count: async (args) => 1,
     findMany: async (args) => {
@@ -235,6 +337,7 @@ const prisma = {
       calls.push(['cursoLocal.create', data]);
       return { ...courseRecord, ...data, statusAprovacao: data.statusAprovacao || 'Pendente' };
     },
+    findUnique: async ({ where }) => (where.id === 1 ? { ...courseRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null),
   },
   vagaEmprego: {
     count: async (args) => 1,
@@ -248,6 +351,7 @@ const prisma = {
       calls.push(['vagaEmprego.create', data]);
       return { ...jobRecord, ...data };
     },
+    findUnique: async ({ where }) => (where.id === 1 ? { ...jobRecord, id: 1, moderationStatus: 'Aprovado', statusAprovacao: 'Aprovado' } : null),
   },
   usuario: {
     findUnique: async ({ where, select }) => {
@@ -263,6 +367,7 @@ const prisma = {
         (where.id && candidate.id === where.id)
         || (where.email && candidate.email === where.email)
         || (where.verificationTokenHash && candidate.verificationTokenHash === where.verificationTokenHash)
+        || (where.passwordResetTokenHash && candidate.passwordResetTokenHash === where.passwordResetTokenHash)
       )) || (where.id === 'authenticated-test-user'
           ? { id: where.id, role: 'ADMIN', emailVerificado: true }
         : where.id === 'authenticated-admin-user'
@@ -275,6 +380,7 @@ const prisma = {
             where.id === usuarioRecord.id
             || where.email === usuarioRecord.email
             || (where.verificationTokenHash && where.verificationTokenHash === usuarioRecord.verificationTokenHash)
+            || (where.passwordResetTokenHash && where.passwordResetTokenHash === usuarioRecord.passwordResetTokenHash)
           )
             ? usuarioRecord
             : null);
@@ -325,11 +431,12 @@ const prisma = {
     },
     updateMany: async ({ where, data }) => {
       calls.push(['usuario.updateMany', where, data]);
-      const matches = usuarioRecord
-        && usuarioRecord.id === where.id
-        && usuarioRecord.emailVerificado === where.emailVerificado
-        && usuarioRecord.verificationTokenHash === where.verificationTokenHash
-        && usuarioRecord.verificationExpiresAt > where.verificationExpiresAt.gt;
+      const matches = usuarioRecord && Object.entries(where).every(([key, expected]) => {
+        if (key === 'verificationExpiresAt' || key === 'passwordResetExpiresAt') {
+          return usuarioRecord[key] > expected.gt;
+        }
+        return usuarioRecord[key] === expected;
+      });
       if (!matches) return { count: 0 };
       usuarioRecord = { ...usuarioRecord, ...data, updatedAt: new Date() };
       return { count: 1 };
@@ -573,6 +680,8 @@ test('POST /auth/register returns conflict for an already registered email', asy
 });
 
 test('POST /auth/login and GET /auth/me authenticate users with a signed token', async () => {
+  auditRecords.length = 0;
+  refreshTokenRecords.length = 0;
   const password = 'senha-segura-1';
   const hashedPassword = await hashPassword(password);
   usuarioRecord = {
@@ -596,6 +705,8 @@ test('POST /auth/login and GET /auth/me authenticate users with a signed token',
   assert.equal(session.user.email, 'user@example.com');
   assert.equal(session.user.passwordHash, undefined);
   assert.ok(session.token);
+  assert.ok(session.refreshToken);
+  assert.ok(auditRecords.some((entry) => entry.action === 'LOGIN' && entry.actorId === 'user-uuid-1'));
 
   const meResponse = await fetch(`${baseUrl}/auth/me`, {
     headers: { authorization: `Bearer ${session.token}` },
@@ -618,6 +729,85 @@ test('POST /auth/login and GET /auth/me authenticate users with a signed token',
 
   const noTokenResponse = await globalThis.fetch(`${baseUrl}/auth/me`);
   assert.equal(noTokenResponse.status, 401);
+});
+
+test('POST /auth/refresh rotates tokens and revokes the token family on reuse', async () => {
+  auditRecords.length = 0;
+  refreshTokenRecords.length = 0;
+  const password = 'senha-segura-1';
+  usuarioRecord = {
+    id: 'refresh-user',
+    nome: 'Sessão',
+    email: 'refresh@example.com',
+    role: 'Membro',
+    emailVerificado: true,
+    tokenVersion: 0,
+    ...(await hashPassword(password)),
+  };
+  const loginResponse = await fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: usuarioRecord.email, password }),
+  });
+  const initialSession = await loginResponse.json();
+  const originalRefreshToken = initialSession.refreshToken;
+
+  const rotationResponse = await globalThis.fetch(`${baseUrl}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: originalRefreshToken }),
+  });
+  const rotatedSession = await rotationResponse.json();
+  assert.equal(rotationResponse.status, 200);
+  assert.ok(rotatedSession.refreshToken);
+  assert.notEqual(rotatedSession.refreshToken, originalRefreshToken);
+  assert.ok(refreshTokenRecords.find((record) => record.tokenHash === createHash('sha256').update(originalRefreshToken).digest('hex')).usedAt);
+
+  const reuseResponse = await globalThis.fetch(`${baseUrl}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: originalRefreshToken }),
+  });
+  assert.equal(reuseResponse.status, 401);
+  assert.equal((await reuseResponse.json()).code, 'REFRESH_TOKEN_REVOKED');
+  assert.ok(refreshTokenRecords.every((record) => record.revokedAt));
+
+  const revokedReplacementResponse = await globalThis.fetch(`${baseUrl}/auth/refresh`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ refreshToken: rotatedSession.refreshToken }),
+  });
+  assert.equal(revokedReplacementResponse.status, 401);
+});
+
+test('POST /auth/reset-password rejects a reset token after its first successful use', async () => {
+  const rawToken = 'single-use-reset-token';
+  usuarioRecord = {
+    id: 'reset-user',
+    email: 'reset@example.com',
+    emailVerificado: true,
+    tokenVersion: 0,
+    passwordResetTokenHash: createHash('sha256').update(rawToken).digest('hex'),
+    passwordResetExpiresAt: new Date(Date.now() + 60_000),
+    ...(await hashPassword('senha-antiga')),
+  };
+
+  const firstResponse = await globalThis.fetch(`${baseUrl}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken, password: 'senha-nova-segura' }),
+  });
+  assert.equal(firstResponse.status, 200);
+  assert.equal(usuarioRecord.passwordResetTokenHash, null);
+  assert.equal(usuarioRecord.tokenVersion, 1);
+
+  const reusedResponse = await globalThis.fetch(`${baseUrl}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: rawToken, password: 'outra-senha-segura' }),
+  });
+  assert.equal(reusedResponse.status, 400);
+  assert.equal((await reusedResponse.json()).code, 'INVALID_RESET_TOKEN');
 });
 
 test('POST /auth/login blocks unverified accounts with a resendable verification error', async () => {
@@ -850,6 +1040,7 @@ test('admin user list returns public fields only', async () => {
 });
 
 test('admins can promote verified members but cannot promote unverified accounts', async () => {
+  auditRecords.length = 0;
   adminUsers = [
     {
       id: 'authenticated-admin-user',
@@ -885,6 +1076,12 @@ test('admins can promote verified members but cannot promote unverified accounts
   assert.equal(promoteResponse.status, 200);
   assert.equal((await promoteResponse.json()).role, 'ADMIN');
   assert.equal(adminUsers.find((user) => user.id === 'verified-member').role, 'ADMIN');
+  assert.ok(auditRecords.some((entry) => (
+    entry.action === 'ROLE_UPDATE'
+    && entry.entityId === 'verified-member'
+    && entry.beforeJson.role === 'Membro'
+    && entry.afterJson.role === 'ADMIN'
+  )));
 
   const unverifiedResponse = await fetchAsAdmin(`${baseUrl}/admin/users/unverified-member/role`, {
     method: 'PATCH',
@@ -1082,6 +1279,7 @@ test('POST /members persists an active status by default and rejects unknown sta
 
 test('PUT /members/:id updates partial and complete member data', async () => {
   calls.length = 0;
+  auditRecords.length = 0;
   const partialResponse = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
     method: 'PUT',
     headers: { 'content-type': 'application/json' },
@@ -1089,6 +1287,7 @@ test('PUT /members/:id updates partial and complete member data', async () => {
   });
   assert.equal(partialResponse.status, 200);
   assert.equal((await partialResponse.json()).status, 'Inativo');
+  assert.ok(auditRecords.some((entry) => entry.action === 'INACTIVATE' && entry.entityId === memberRecord.id));
 
   const completeResponse = await fetch(`${baseUrl}/members/${memberRecord.id}`, {
     method: 'PUT',
@@ -1202,6 +1401,61 @@ test('POST /events rejects an invalid date', async () => {
   assert.equal(response.status, 400);
 });
 
+test('event registrations are tied to the authenticated user and can be approved or cancelled', async () => {
+  eventEnrollmentRecords.length = 0;
+  auditRecords.length = 0;
+  const createResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/events/event-1/enrollments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId: 'spoofed-user-id' }),
+  });
+  const created = await createResponse.json();
+  assert.equal(createResponse.status, 201);
+  assert.equal(created.userId, 'authenticated-member-user');
+  assert.equal(created.status, 'Pendente');
+
+  const listResponse = await fetchAsAdmin(`${baseUrl}/events/event-1/enrollments`);
+  assert.equal(listResponse.status, 200);
+  assert.equal((await listResponse.json()).data[0].user.email, 'user@example.com');
+
+  const approvalResponse = await fetchAsAdmin(`${baseUrl}/events/event-1/enrollments/${created.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'Confirmada' }),
+  });
+  assert.equal(approvalResponse.status, 200);
+  assert.equal((await approvalResponse.json()).status, 'Confirmada');
+  assert.ok(auditRecords.some((entry) => entry.action === 'EVENT_ENROLLMENT_UPDATE'));
+
+  const cancelResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/events/event-1/enrollments/${created.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(cancelResponse.status, 204);
+  assert.equal(eventEnrollmentRecords[0].status, 'Cancelada');
+});
+
+test('course enrollment ownership comes from the authenticated account and supports review statuses', async () => {
+  courseEnrollmentRecords.length = 0;
+  auditRecords.length = 0;
+  const createResponse = await fetchWithToken(memberSessionToken, `${baseUrl}/courses/1/enrollments`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ memberId: 'spoofed-member-id' }),
+  });
+  const created = await createResponse.json();
+  assert.equal(createResponse.status, 201);
+  assert.equal(created.userId, 'authenticated-member-user');
+
+  const updateResponse = await fetchAsAdmin(`${baseUrl}/courses/1/enrollments/${created.id}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ status: 'Rejeitada', note: 'Turma lotada' }),
+  });
+  assert.equal(updateResponse.status, 200);
+  assert.equal((await updateResponse.json()).status, 'Rejeitada');
+  assert.ok(auditRecords.some((entry) => entry.action === 'COURSE_ENROLLMENT_UPDATE'));
+});
+
 test('GET /activities requests the ten most recent activities', async () => {
   calls.length = 0;
   const response = await fetch(`${baseUrl}/activities`);
@@ -1259,6 +1513,7 @@ test('GET /finance/summary rejects malformed month filters', async () => {
 });
 
 test('POST /finance/transactions validates and persists a transaction', async () => {
+  auditRecords.length = 0;
   adminUsers = [{
     id: 'authenticated-admin-user',
     role: 'ADMIN',
@@ -1286,6 +1541,11 @@ test('POST /finance/transactions validates and persists a transaction', async ()
   assert.equal(transaction.valor, 680);
   assert.equal(calls[0][0], 'transacao.create');
   assert.equal(calls[0][1].data.toISOString(), '2026-10-24T12:00:00.000Z');
+  assert.ok(auditRecords.some((entry) => (
+    entry.action === 'CREATE'
+    && entry.entity === 'Transacao'
+    && entry.afterJson.valor === 680
+  )));
 });
 
 test('POST /finance/transactions rejects invalid fields and amounts', async () => {

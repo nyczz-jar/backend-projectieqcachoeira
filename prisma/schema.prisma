@@ -9,11 +9,12 @@ datasource db {
 } 
 
 model Event {
-  id        String   @id @default(uuid())
-  title     String
-  date      DateTime
-  location  String
-  createdAt DateTime @default(now())
+  id          String            @id @default(uuid())
+  title       String
+  date        DateTime
+  location    String
+  createdAt   DateTime          @default(now())
+  enrollments EventEnrollment[]
 
   @@index([date])
 }
@@ -99,6 +100,7 @@ model CursoLocal {
   moderationReason String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
+  enrollments     CourseEnrollment[]
 
   @@index([statusAprovacao, createdAt])
   @@index([moderationStatus, createdAt])
@@ -120,6 +122,7 @@ model VagaEmprego {
   moderationReason String?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
+  applications    VacancyApplication[]
 
   @@index([statusAprovacao, dataPublicacao])
   @@index([moderationStatus, dataPublicacao])
@@ -128,27 +131,46 @@ model VagaEmprego {
 
 model CourseEnrollment {
   id        Int      @id @default(autoincrement())
-  memberId  String
+  userId    String
   courseId  Int
   status    String   @default("Pendente")
   note      String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  user      Usuario  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course    CursoLocal @relation(fields: [courseId], references: [id], onDelete: Cascade)
 
-  @@unique([memberId, courseId])
+  @@unique([userId, courseId])
   @@index([courseId, status])
+}
+
+model EventEnrollment {
+  id        Int      @id @default(autoincrement())
+  userId    String
+  eventId   String
+  status    String   @default("Pendente")
+  note      String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  user      Usuario @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event     Event   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, eventId])
+  @@index([eventId, status])
 }
 
 model VacancyApplication {
   id        Int      @id @default(autoincrement())
-  memberId  String
+  userId    String
   jobId     Int
   status    String   @default("Pendente")
   note      String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  user      Usuario @relation(fields: [userId], references: [id], onDelete: Cascade)
+  job       VagaEmprego @relation(fields: [jobId], references: [id], onDelete: Cascade)
 
-  @@unique([memberId, jobId])
+  @@unique([userId, jobId])
   @@index([jobId, status])
 }
 
@@ -169,6 +191,9 @@ model Usuario {
   verificationExpiresAt DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  courseEnrollments CourseEnrollment[]
+  eventEnrollments EventEnrollment[]
+  vacancyApplications VacancyApplication[]
 }
 
 model RefreshToken {
