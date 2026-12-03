@@ -41,6 +41,7 @@ function sendPrismaError(res, error, fallbackMessage, options = {}) {
       error: options.conflictMessage || 'Já existe um registro com esses dados.',
       code: options.conflictCode || 'CONFLICT',
     });
+
   }
   if (error?.code === 'P2025') {
     return res.status(404).json({
@@ -270,6 +271,7 @@ const DECLARED_PROTECTED_ROUTES = new Set([
   'GET /audit-logs',
   'GET /dashboard/summary',
   'GET /notifications/summary',
+  'GET /me/enrollments',
   'GET /events',
   'POST /events',
   'POST /events/:id/enrollments',
@@ -1078,10 +1080,31 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         result.scalesNext7Days = await prismaClient.scale.count({
           where: { memberId: member.id, date: { gte: now, lte: nextWeek } },
         });
+
       }
       return res.json(result);
     } catch (error) {
       return sendPrismaError(res, error, 'Não foi possível buscar notificações.', { errorCode: 'NOTIFICATIONS_ERROR' });
+    }
+  });
+
+  app.get('/me/enrollments', async (req, res) => {
+    try {
+      const [courses, events] = await Promise.all([
+        prismaClient.courseEnrollment.findMany({
+          where: { userId: req.user.id },
+          select: { id: true, courseId: true, status: true },
+          orderBy: { createdAt: 'desc' },
+        }),
+        prismaClient.eventEnrollment.findMany({
+          where: { userId: req.user.id },
+          select: { id: true, eventId: true, status: true },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+      return res.json({ courses, events });
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível buscar suas inscrições.');
     }
   });
 

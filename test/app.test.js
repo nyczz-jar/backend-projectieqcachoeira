@@ -259,8 +259,10 @@ const prisma = {
       return record;
     },
     findMany: async ({ where }) => eventEnrollmentRecords
-      .filter((record) => record.eventId === where.eventId)
-      .map((record) => ({ ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } })),
+      .filter((record) => where.userId ? record.userId === where.userId : record.eventId === where.eventId)
+      .map((record) => where.userId
+        ? { id: record.id, eventId: record.eventId, status: record.status }
+        : { ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } }),
     count: async ({ where }) => eventEnrollmentRecords.filter((record) => record.eventId === where.eventId).length,
     findUnique: async ({ where, include }) => {
       const record = eventEnrollmentRecords.find((item) => item.id === where.id);
@@ -285,8 +287,10 @@ const prisma = {
       return record;
     },
     findMany: async ({ where }) => courseEnrollmentRecords
-      .filter((record) => record.courseId === where.courseId)
-      .map((record) => ({ ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } })),
+      .filter((record) => where.userId ? record.userId === where.userId : record.courseId === where.courseId)
+      .map((record) => where.userId
+        ? { id: record.id, courseId: record.courseId, status: record.status }
+        : { ...record, user: { id: record.userId, nome: 'Usuário Teste', email: 'user@example.com' } }),
     count: async ({ where }) => courseEnrollmentRecords.filter((record) => record.courseId === where.courseId).length,
     findUnique: async ({ where, include }) => {
       const record = courseEnrollmentRecords.find((item) => item.id === where.id);
@@ -1935,6 +1939,29 @@ test('notifications summary returns profile counts', async () => {
   assert.equal(typeof summary.coursesPending, 'number');
   assert.equal(typeof summary.jobsPending, 'number');
   assert.equal(typeof summary.scalesNext7Days, 'number');
+});
+
+test('GET /me/enrollments returns only the authenticated user registrations', async () => {
+  const previousCourses = courseEnrollmentRecords.slice();
+  const previousEvents = eventEnrollmentRecords.slice();
+  courseEnrollmentRecords.splice(0, courseEnrollmentRecords.length,
+    { id: 41, courseId: 7, userId: 'authenticated-member-user', status: 'Pendente' },
+    { id: 42, courseId: 8, userId: 'another-user', status: 'Confirmada' });
+  eventEnrollmentRecords.splice(0, eventEnrollmentRecords.length,
+    { id: 51, eventId: 'event-1', userId: 'authenticated-member-user', status: 'Confirmada' },
+    { id: 52, eventId: 'event-2', userId: 'another-user', status: 'Pendente' });
+
+  try {
+    const response = await fetchWithToken(memberSessionToken, `${baseUrl}/me/enrollments`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      courses: [{ id: 41, courseId: 7, status: 'Pendente' }],
+      events: [{ id: 51, eventId: 'event-1', status: 'Confirmada' }],
+    });
+  } finally {
+    courseEnrollmentRecords.splice(0, courseEnrollmentRecords.length, ...previousCourses);
+    eventEnrollmentRecords.splice(0, eventEnrollmentRecords.length, ...previousEvents);
+  }
 });
 
 test('route registry declares every public or protected route', () => {
