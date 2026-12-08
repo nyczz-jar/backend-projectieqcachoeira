@@ -35,6 +35,50 @@ function fetchAsMember(url, options = {}) {
   return fetchWithToken(memberSessionToken, url, options);
 }
 
+const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+function createTestMediaStorage() {
+  return {
+    uploadImage: async (_buffer, mimeType) => ({
+      imageUrl: 'https://cdn.example.com/uploaded-image.png',
+      storageKey: 'test-media-image',
+      mimeType,
+    }),
+    deleteImage: async () => {},
+    fetchImage: async (imageUrl, expectedMimeType) => {
+      const mimeType = expectedMimeType || (imageUrl.endsWith('.png') ? 'image/png' : 'image/jpeg');
+      return { buffer: mimeType === 'image/png' ? validPng : validJpeg, mimeType };
+    },
+  };
+}
+
+function zipEntryNames(buffer) {
+  const endSignature = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+  const endOffset = buffer.lastIndexOf(endSignature);
+  assert.notEqual(endOffset, -1, 'ZIP end-of-central-directory record exists');
+  const entryCount = buffer.readUInt16LE(endOffset + 10);
+  let offset = buffer.readUInt32LE(endOffset + 16);
+  const names = [];
+  for (let index = 0; index < entryCount; index += 1) {
+    assert.equal(buffer.readUInt32LE(offset), 0x02014b50, 'ZIP central directory entry exists');
+    const nameLength = buffer.readUInt16LE(offset + 28);
+    const extraLength = buffer.readUInt16LE(offset + 30);
+    const commentLength = buffer.readUInt16LE(offset + 32);
+    names.push(buffer.toString('utf8', offset + 46, offset + 46 + nameLength));
+    offset += 46 + nameLength + extraLength + commentLength;
+  }
+  return names;
+}
+
+async function closeTestServer(testServer) {
+  const closed = new Promise((resolve, reject) => {
+    testServer.close((error) => error ? reject(error) : resolve());
+  });
+  if (typeof testServer.closeAllConnections === 'function') testServer.closeAllConnections();
+  await closed;
+}
+
 let server;
 let baseUrl;
 let failDatabaseRequests = false;
@@ -48,7 +92,9 @@ const auditRecords = [];
 const eventEnrollmentRecords = [];
 const courseEnrollmentRecords = [];
 const vacancyApplicationRecords = [];
+const cultoMediaRecords = [];
 let nextRefreshTokenId = 1;
+let nextCultoMediaId = 1;
 const emailService = {
   sendVerificationEmail: async (message) => {
     if (failEmailSend) throw new Error('Brevo API unavailable');
@@ -151,6 +197,60 @@ const prisma = {
       if (failDatabaseRequests) throw new Error('Database unavailable');
       calls.push(['transacao.create', data]);
       return { id: 2, ...data, createdAt: new Date('2026-10-27T12:00:00.000Z') };
+    },
+  },
+  cultoMedia: {
+    findMany: async ({ where = {}, orderBy, select } = {}) => {
+      if (failDatabaseRequests) throw new Error('Database unavailable');
+      calls.push(['cultoMedia.findMany', { where, orderBy, select }]);
+      const records = cultoMediaRecords.filter((item) => {
+        if (where.ativo !== undefined && item.ativo !== where.ativo) return false;
+        if (where.OR && !where.OR.some((condition) => (
+          condition.dataExpiracao === null
+            ? item.dataExpiracao === null
+            : condition.dataExpiracao?.gte && item.dataExpiracao >= condition.dataExpiracao.gte
+        ))) return false;
+        return true;
+      }).sort((first, second) => first.ordem - second.ordem || new Date(first.createdAt) - new Date(second.createdAt));
+      return select ? records.map((item) => Object.fromEntries(Object.keys(select).map((key) => [key, item[key]]))) : records.map((item) => ({ ...item }));
+    },
+    create: async ({ data }) => {
+      if (failDatabaseRequests) throw new Error('Database unavailable');
+      const item = {
+        id: `culto-media-${nextCultoMediaId++}`,
+        ordem: 0,
+        ativo: true,
+        descricao: null,
+        dataExpiracao: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        ...data,
+      };
+      cultoMediaRecords.push(item);
+      return { ...item };
+    },
+    findUnique: async ({ where }) => {
+      const item = cultoMediaRecords.find((record) => record.id === where.id);
+      return item ? { ...item } : null;
+    },
+    update: async ({ where, data }) => {
+      const item = cultoMediaRecords.find((record) => record.id === where.id);
+      if (!item) {
+        const error = new Error('Record not found');
+        error.code = 'P2025';
+        throw error;
+      }
+      Object.assign(item, data, { updatedAt: new Date() });
+      return { ...item };
+    },
+    delete: async ({ where }) => {
+      const index = cultoMediaRecords.findIndex((record) => record.id === where.id);
+      if (index < 0) {
+        const error = new Error('Record not found');
+        error.code = 'P2025';
+        throw error;
+      }
+      return cultoMediaRecords.splice(index, 1)[0];
     },
   },
   auditLog: {
@@ -1456,8 +1556,7 @@ test('GET /dashboard/summary reports database failures as HTTP 500', async () =>
 });
 
 after(async () => {
-  server.close();
-  await once(server, 'close');
+  await closeTestServer(server);
 });
 
 test('GET /events requests events ordered by date ascending', async () => {
@@ -2120,4 +2219,106 @@ test('scale migration links exactly one normalized member and reports ambiguity'
   assert.equal(report.ambiguous.length, 0);
   assert.equal(report.unmatched[0].scaleId, 'scale-3');
   assert.equal(updates.length, 2);
+});
+
+test('worship media listing and ZIP include active, unexpired images in order', async () => {
+  const now = new Date();
+  cultoMediaRecords.splice(0, cultoMediaRecords.length,
+    { id: 'media-second', titulo: 'Conferência Família', imageUrl: 'https://cdn.example.com/familia.jpg', mimeType: 'image/jpeg', ordem: 2, ativo: true, dataExpiracao: null, createdAt: new Date('2026-12-02T00:00:00Z') },
+    { id: 'media-first', titulo: 'Aviso Jovens', imageUrl: 'https://cdn.example.com/jovens.png', mimeType: 'image/png', ordem: 1, ativo: true, dataExpiracao: new Date(now.getTime() + 86400000), createdAt: new Date('2026-12-01T00:00:00Z') },
+    { id: 'media-expired', titulo: 'Arte expirada', imageUrl: 'https://cdn.example.com/expired.png', mimeType: 'image/png', ordem: 0, ativo: true, dataExpiracao: new Date(now.getTime() - 86400000), createdAt: new Date('2026-12-03T00:00:00Z') },
+    { id: 'media-paused', titulo: 'Arte pausada', imageUrl: 'https://cdn.example.com/paused.png', mimeType: 'image/png', ordem: 3, ativo: false, dataExpiracao: null, createdAt: new Date('2026-12-04T00:00:00Z') },
+  );
+  const mediaServer = createApp(prisma, emailService, { mediaStorage: createTestMediaStorage() }).listen(0, '127.0.0.1');
+  await once(mediaServer, 'listening');
+  const mediaUrl = `http://127.0.0.1:${mediaServer.address().port}/midia`;
+  try {
+    const listing = await fetchAsMember(mediaUrl);
+    assert.equal(listing.status, 200);
+    const visible = await listing.json();
+    assert.deepEqual(visible.map((item) => item.titulo), ['Aviso Jovens', 'Conferência Família']);
+    const download = await fetchAsMember(`${mediaUrl}/pacote-zip`);
+    assert.equal(download.status, 200);
+    assert.match(download.headers.get('content-type'), /application\/zip/);
+    const entries = zipEntryNames(Buffer.from(await download.arrayBuffer()));
+    assert.deepEqual(entries, ['01-aviso-jovens.png', '02-conferencia-familia.jpg']);
+    const adminListing = await fetchAsAdmin(mediaUrl);
+    assert.equal((await adminListing.json()).length, 4);
+  } finally {
+    await closeTestServer(mediaServer);
+    cultoMediaRecords.splice(0, cultoMediaRecords.length);
+  }
+});
+
+test('worship media writes are admin-only and audited for create, update, reordering and delete', async () => {
+  cultoMediaRecords.splice(0, cultoMediaRecords.length);
+  const mediaServer = createApp(prisma, emailService, { mediaStorage: createTestMediaStorage() }).listen(0, '127.0.0.1');
+  await once(mediaServer, 'listening');
+  const mediaUrl = `http://127.0.0.1:${mediaServer.address().port}/midia`;
+  const payload = { titulo: 'Aviso do culto', imageUrl: 'https://cdn.example.com/aviso.png' };
+  try {
+    const memberCreate = await fetchAsMember(mediaUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const memberUpdate = await fetchAsMember(`${mediaUrl}/missing`, { method: 'PUT' });
+    const memberReorder = await fetchAsMember(`${mediaUrl}/reordenar`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ orderedIds: ['missing'] }),
+    });
+    const memberDelete = await fetchAsMember(`${mediaUrl}/missing`, { method: 'DELETE' });
+    assert.deepEqual([memberCreate.status, memberUpdate.status, memberReorder.status, memberDelete.status], [403, 403, 403, 403]);
+    assert.equal(cultoMediaRecords.length, 0);
+
+    const createdResponse = await fetchAsAdmin(mediaUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(createdResponse.status, 201);
+    const created = await createdResponse.json();
+    assert.equal(created.titulo, payload.titulo);
+    const updateResponse = await fetchAsAdmin(`${mediaUrl}/${created.id}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ativo: false }),
+    });
+    assert.equal(updateResponse.status, 200);
+    const reorderResponse = await fetchAsAdmin(`${mediaUrl}/reordenar`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ orderedIds: [created.id] }),
+    });
+    assert.equal(reorderResponse.status, 200);
+    const deleteResponse = await fetchAsAdmin(`${mediaUrl}/${created.id}`, { method: 'DELETE' });
+    assert.equal(deleteResponse.status, 204);
+    assert.deepEqual(
+      auditRecords.filter((record) => record.entity === 'CultoMedia').slice(-4).map((record) => record.action),
+      ['CREATE', 'UPDATE', 'REORDER', 'DELETE'],
+    );
+  } finally {
+    await closeTestServer(mediaServer);
+    cultoMediaRecords.splice(0, cultoMediaRecords.length);
+  }
+});
+
+test('worship media ZIP reports an empty package and image validation rejects unsafe sources', async () => {
+  const { assertValidImageBuffer, MAX_IMAGE_BYTES, parseHttpsImageUrl } = require('../src/services/cultoMediaStorage');
+  assert.doesNotThrow(() => assertValidImageBuffer(validPng, 'image/png'));
+  assert.throws(() => assertValidImageBuffer(validPng, 'image/jpeg'), /conteúdo do arquivo/);
+  assert.throws(() => assertValidImageBuffer(Buffer.alloc(MAX_IMAGE_BYTES + 1), 'image/png'), /10 MB/);
+  assert.throws(() => parseHttpsImageUrl('http://cdn.example.com/image.png'), /HTTPS/);
+  assert.throws(() => parseHttpsImageUrl('https://127.0.0.1/image.png'), /pública/);
+  cultoMediaRecords.splice(0, cultoMediaRecords.length);
+  const mediaServer = createApp(prisma, emailService, { mediaStorage: createTestMediaStorage() }).listen(0, '127.0.0.1');
+  await once(mediaServer, 'listening');
+  try {
+    const response = await fetchAsMember(`http://127.0.0.1:${mediaServer.address().port}/midia/pacote-zip`);
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).code, 'MEDIA_PACKAGE_EMPTY');
+  } finally {
+    await closeTestServer(mediaServer);
+  }
 });

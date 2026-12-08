@@ -3,6 +3,8 @@ const { createHash, randomBytes } = require('node:crypto');
 const express = require('express');
 const prisma = require('./lib/prisma');
 const { sendVerificationEmail } = require('./services/emailService');
+const { registerCultoMediaRoutes } = require('./routes/cultoMedia');
+const { createCultoMediaStorage } = require('./services/cultoMediaStorage');
 const { createAccessToken, verifyAccessToken } = require('./utils/accessToken');
 const { hashPassword, verifyPassword } = require('./utils/passwordHash');
 
@@ -310,6 +312,12 @@ const DECLARED_PROTECTED_ROUTES = new Set([
   'POST /jobs/:id/applications',
   'GET /jobs/:id/applications',
   'PATCH /jobs/:id/applications/:applicationId',
+  'GET /midia',
+  'GET /midia/pacote-zip',
+  'POST /midia',
+  'PUT /midia/:id',
+  'PATCH /midia/reordenar',
+  'DELETE /midia/:id',
 ]);
 
 function requirePermission(permission) {
@@ -378,7 +386,7 @@ function toJob(record) {
   };
 }
 
-function createApp(prismaClient = prisma, emailService = { sendVerificationEmail }) {
+function createApp(prismaClient = prisma, emailService = { sendVerificationEmail }, { mediaStorage = createCultoMediaStorage() } = {}) {
   const app = express();
   if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
 
@@ -849,6 +857,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   app.use(requireAuth(prismaClient));
   app.use('/members', requireAdmin);
   app.use('/finance', requireAdmin);
+  registerCultoMediaRoutes(app, prismaClient, mediaStorage, recordAudit, requireAdmin);
 
   app.post('/auth/change-password', async (req, res) => {
     const currentPassword = req.body?.currentPassword;

@@ -194,6 +194,27 @@ model Usuario {
   courseEnrollments CourseEnrollment[]
   eventEnrollments EventEnrollment[]
   vacancyApplications VacancyApplication[]
+  cultoMedia CultoMedia[]
+}
+
+model CultoMedia {
+  id            String   @id @default(uuid())
+  titulo        String
+  descricao     String?
+  imageUrl      String
+  storageKey    String?
+  mimeType      String
+  ordem         Int      @default(0)
+  ativo         Boolean  @default(true)
+  dataExpiracao DateTime?
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  createdBy     Usuario? @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([ordem, createdAt])
+  @@index([ativo, dataExpiracao])
+  @@index([createdById])
 }
 
 model RefreshToken {
