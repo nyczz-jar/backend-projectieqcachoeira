@@ -2157,19 +2157,86 @@ test('route registry declares every public or protected route', () => {
   }
 });
 
-test('CORS allows configured origin and blocks unknown origin', async () => {
-  process.env.CORS_ORIGINS = 'https://app.ieq.local';
-  const app = createApp(prisma);
-  const listenServer = app.listen(0);
-  await once(listenServer, 'listening');
-  const url = `http://127.0.0.1:${listenServer.address().port}/`;
-  const allowed = await globalThis.fetch(url, { headers: { Origin: 'https://app.ieq.local' } });
-  assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://app.ieq.local');
-  const blocked = await globalThis.fetch(url, { headers: { Origin: 'https://malicious.example' } });
-  assert.equal(blocked.headers.get('access-control-allow-origin'), null);
-  listenServer.close();
-  await once(listenServer, 'close');
-  delete process.env.CORS_ORIGINS;
+test('CORS supports configured URL variables and normalizes trailing slashes for preflight', async () => {
+  const envKeys = ['NODE_ENV', 'CORS_ORIGINS', 'CORS_ORIGIN', 'ALLOWED_ORIGINS', 'FRONTEND_URL'];
+  const previousEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+  const listenServers = [];
+
+  try {
+    process.env.NODE_ENV = 'production';
+    delete process.env.CORS_ORIGINS;
+    delete process.env.ALLOWED_ORIGINS;
+    process.env.CORS_ORIGIN = 'https://app.ieq.local/';
+    process.env.FRONTEND_URL = 'https://project-ieq-cachoeira.vercel.app/';
+
+    const app = createApp(prisma);
+    const listenServer = app.listen(0);
+    listenServers.push(listenServer);
+    await once(listenServer, 'listening');
+    const url = `http://127.0.0.1:${listenServer.address().port}/`;
+
+    for (const origin of [
+      'https://project-ieq-cachoeira.vercel.app',
+      'https://app.ieq.local',
+    ]) {
+      const preflight = await globalThis.fetch(url, {
+        method: 'OPTIONS',
+        headers: {
+          Origin: origin,
+          'Access-Control-Request-Method': 'POST',
+          'Access-Control-Request-Headers': 'authorization,content-type',
+        },
+      });
+      assert.equal(preflight.status, 204);
+      assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+      assert.match(preflight.headers.get('access-control-allow-methods'), /POST/);
+      assert.match(preflight.headers.get('access-control-allow-headers'), /Authorization/i);
+      assert.match(preflight.headers.get('access-control-allow-headers'), /Content-Type/i);
+    }
+
+    const blocked = await globalThis.fetch(url, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://malicious.example',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(blocked.headers.get('access-control-allow-origin'), null);
+
+    const blockedLocalhost = await globalThis.fetch(url, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://localhost:3000',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(blockedLocalhost.headers.get('access-control-allow-origin'), null);
+
+    process.env.NODE_ENV = 'development';
+    for (const key of ['CORS_ORIGINS', 'CORS_ORIGIN', 'ALLOWED_ORIGINS', 'FRONTEND_URL']) {
+      delete process.env[key];
+    }
+    const developmentServer = createApp(prisma).listen(0);
+    listenServers.push(developmentServer);
+    await once(developmentServer, 'listening');
+    const developmentPreflight = await globalThis.fetch(
+      `http://127.0.0.1:${developmentServer.address().port}/`,
+      {
+        method: 'OPTIONS',
+        headers: {
+          Origin: 'http://localhost:3000',
+          'Access-Control-Request-Method': 'POST',
+        },
+      },
+    );
+    assert.equal(developmentPreflight.headers.get('access-control-allow-origin'), 'http://localhost:3000');
+  } finally {
+    await Promise.all(listenServers.map(closeTestServer));
+    for (const key of envKeys) {
+      if (previousEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = previousEnv[key];
+    }
+  }
 });
 
 test('login rate limit returns 429 with Retry-After', async () => {

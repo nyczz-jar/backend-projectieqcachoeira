@@ -386,14 +386,30 @@ function toJob(record) {
   };
 }
 
+function getAllowedCorsOrigins() {
+  const configuredOrigins = ['CORS_ORIGINS', 'CORS_ORIGIN', 'ALLOWED_ORIGINS', 'FRONTEND_URL']
+    .flatMap((key) => (process.env[key] || '').split(','))
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+    .map((origin) => {
+      try {
+        const url = new URL(origin);
+        return ['http:', 'https:'].includes(url.protocol) ? url.origin : null;
+      } catch {
+        return origin.replace(/\/+$/, '');
+      }
+    })
+    .filter(Boolean);
+
+  if (process.env.NODE_ENV === 'development') configuredOrigins.push('http://localhost:3000');
+  return [...new Set(configuredOrigins)];
+}
+
 function createApp(prismaClient = prisma, emailService = { sendVerificationEmail }, { mediaStorage = createCultoMediaStorage() } = {}) {
   const app = express();
   if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
 
-  const allowedOrigins = (process.env.CORS_ORIGINS || (process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3000'))
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
+  const allowedOrigins = getAllowedCorsOrigins();
   app.use(cors({
     origin(origin, callback) {
       if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
