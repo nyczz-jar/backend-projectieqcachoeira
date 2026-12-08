@@ -229,9 +229,9 @@ function requireVerifiedUser(req, res, next) {
 const PERMISSIONS = {
   'events:read': ['ADMIN', 'Membro'],
   'activities:read': ['ADMIN', 'Membro'],
-  'members:read': ['ADMIN', 'Membro'],
+  'members:read': ['ADMIN'],
   'scales:read': ['ADMIN', 'Membro'],
-  'finance:read': ['ADMIN', 'Membro'],
+  'finance:read': ['ADMIN'],
   'courses:read': ['ADMIN', 'Membro'],
   'jobs:read': ['ADMIN', 'Membro'],
   'dashboard:read': ['ADMIN', 'Membro'],
@@ -281,6 +281,7 @@ const DECLARED_PROTECTED_ROUTES = new Set([
   'GET /activities',
   'POST /activities',
   'GET /members',
+  'GET /members/:id',
   'POST /members',
   'PUT /members/:id',
   'GET /scales',
@@ -846,6 +847,8 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   app.use(requireAuth(prismaClient));
+  app.use('/members', requireAdmin);
+  app.use('/finance', requireAdmin);
 
   app.post('/auth/change-password', async (req, res) => {
     const currentPassword = req.body?.currentPassword;
@@ -1104,10 +1107,11 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     }
   });
 
-  app.get('/dashboard/summary', requirePermission('dashboard:read'), async (_req, res) => {
+  app.get('/dashboard/summary', requirePermission('dashboard:read'), async (req, res) => {
     const now = new Date();
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const nextMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+    const isAdmin = req.user?.role === 'ADMIN';
 
     try {
       const [
@@ -1118,7 +1122,7 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
         proximosEventos,
         atividadesRecentes,
       ] = await Promise.all([
-        prismaClient.member.count({ where: { status: 'Ativo' } }),
+        isAdmin ? prismaClient.member.count({ where: { status: 'Ativo' } }) : Promise.resolve(null),
         prismaClient.event.count({ where: { date: { gte: monthStart, lt: nextMonthStart } } }),
         prismaClient.triagemSocial.count({ where: { statusEncaminhamento: 'Pendente' } }),
         prismaClient.scale.findMany({
@@ -1333,6 +1337,16 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
   });
 
   // --- ROTAS DE MEMBROS --- //
+  app.get('/members/:id', requirePermission('members:read'), async (req, res) => {
+    try {
+      const member = await prismaClient.member.findUnique({ where: { id: req.params.id } });
+      if (!member) return res.status(404).json({ error: 'O membro não foi encontrado.', code: 'NOT_FOUND' });
+      return res.json(member);
+    } catch (error) {
+      return sendPrismaError(res, error, 'Não foi possível buscar o membro.');
+    }
+  });
+
   app.get('/members', requirePermission('members:read'), async (req, res) => {
     const pagination = parsePagination(req.query);
     if (pagination.error) return res.status(400).json({ error: pagination.error, code: pagination.code });
@@ -1436,7 +1450,15 @@ function createApp(prismaClient = prisma, emailService = { sendVerificationEmail
     if (req.query.search) where.volunteer = { contains: req.query.search, mode: 'insensitive' };
     try {
       const [scales, total] = await Promise.all([
-        prismaClient.scale.findMany({ where, orderBy: [{ date: 'asc' }, { id: 'asc' }], skip: pagination.skip, take: pagination.limit }),
+        prismaClient.scale.findMany({
+          where,
+          orderBy: [{ date: 'asc' }, { id: 'asc' }],
+          skip: pagination.skip,
+          take: pagination.limit,
+          ...(req.user?.role === 'ADMIN' ? {} : {
+            select: { id: true, ministry: true, date: true, volunteer: true },
+          }),
+        }),
         prismaClient.scale.count({ where }),
       ]);
       return res.json(paginatedResponse(scales, { page: pagination.page, limit: pagination.limit, total }));

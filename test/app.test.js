@@ -31,6 +31,10 @@ function fetchAsAdmin(url, options = {}) {
   return fetchWithToken(adminSessionToken, url, options);
 }
 
+function fetchAsMember(url, options = {}) {
+  return fetchWithToken(memberSessionToken, url, options);
+}
+
 let server;
 let baseUrl;
 let failDatabaseRequests = false;
@@ -1273,6 +1277,73 @@ test('GET /dashboard/summary returns current database metrics and recent records
     orderBy: { createdAt: 'desc' },
     take: 4,
   });
+});
+
+test('GET /dashboard/summary omits member counts for regular members', async () => {
+  calls.length = 0;
+  const response = await fetchAsMember(`${baseUrl}/dashboard/summary`);
+  const summary = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(summary.metricas.membrosAtivos, null);
+  assert.equal(calls.some(([name]) => name === 'member.count'), false);
+  assert.equal(summary.metricas.eventosMes, 2);
+  assert.equal(summary.metricas.voluntariosEscalados, 2);
+});
+
+test('member routes are admin-only while admins retain list and detail access', async () => {
+  calls.length = 0;
+  const memberRequests = [
+    ['GET', '/members'],
+    ['GET', `/members/${memberRecord.id}`],
+    ['GET', '/members?search=Ana'],
+    ['POST', '/members'],
+    ['PUT', `/members/${memberRecord.id}`],
+    ['PATCH', `/members/${memberRecord.id}`],
+    ['DELETE', `/members/${memberRecord.id}`],
+  ];
+  for (const [method, path] of memberRequests) {
+    const response = await fetchAsMember(`${baseUrl}${path}`, { method });
+    assert.equal(response.status, 403, `${method} ${path} should be forbidden to a member`);
+    assert.equal((await response.json()).code, 'FORBIDDEN_ADMIN_ONLY');
+  }
+  assert.equal(calls.some(([name]) => name.startsWith('member.')), false);
+
+  const listResponse = await fetchAsAdmin(`${baseUrl}/members`);
+  const list = await listResponse.json();
+  assert.equal(listResponse.status, 200);
+  assert.equal(list.data[0].name, memberRecord.name);
+
+  const detailResponse = await fetchAsAdmin(`${baseUrl}/members/${memberRecord.id}`);
+  assert.equal(detailResponse.status, 200);
+  assert.equal((await detailResponse.json()).name, memberRecord.name);
+});
+
+test('members can read scales without receiving private member fields', async () => {
+  calls.length = 0;
+  const response = await fetchAsMember(`${baseUrl}/scales`);
+  const result = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(result.data[0].volunteer, 'Ana');
+  assert.equal(Object.hasOwn(result.data[0], 'memberId'), false);
+  const query = calls.find(([name]) => name === 'scale.findMany')[1];
+  assert.deepEqual(query.select, { id: true, ministry: true, date: true, volunteer: true });
+});
+
+test('members receive 403 for finance reads and writes', async () => {
+  const financeRequests = [
+    ['GET', '/finance/summary?month=2026-10'],
+    ['GET', '/finance/transactions'],
+    ['POST', '/finance/transactions'],
+    ['PATCH', '/finance/transactions/1'],
+    ['DELETE', '/finance/transactions/1'],
+  ];
+  for (const [method, path] of financeRequests) {
+    const response = await fetchAsMember(`${baseUrl}${path}`, { method });
+    assert.equal(response.status, 403, `${method} ${path} should be forbidden to a member`);
+    assert.equal((await response.json()).code, 'FORBIDDEN_ADMIN_ONLY');
+  }
 });
 
 test('POST /members persists an active status by default and rejects unknown statuses', async () => {
